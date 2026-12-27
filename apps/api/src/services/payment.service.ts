@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { CurrencyCode, PaymentProvider } from '@prisma/client';
+import { convertMinorCurrency } from '@tutorpulse/shared';
 import { prisma } from '../lib/prisma.js';
 import { env } from '../config/env.js';
 import {
@@ -196,6 +197,8 @@ export async function finalizeConfirmedBookingEscrow(params: {
   userAgent?: string;
 }) {
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${params.bookingId} FOR UPDATE`;
+
     const booking = await tx.booking.findUnique({
       where: { id: params.bookingId },
       include: {
@@ -214,30 +217,46 @@ export async function finalizeConfirmedBookingEscrow(params: {
     }
 
     let walletDebitedMinor = 0;
+    let walletCurrency: CurrencyCode = booking.currency;
+    let bookingCurrencyDebitMinor = 0;
     if (params.useWalletBalance && booking.totalPaidMinor > 0) {
       const wallet = await tx.wallet.upsert({
         where: { userId: params.payerUserId },
         update: {},
         create: { userId: params.payerUserId, currency: booking.currency },
       });
+      walletCurrency = wallet.currency;
 
-      walletDebitedMinor = Math.min(wallet.availableMinor, booking.totalPaidMinor);
-      if (walletDebitedMinor > 0) {
-        await tx.wallet.update({
-          where: { id: wallet.id },
-          data: { availableMinor: { decrement: walletDebitedMinor } },
+      const requiredInWalletCurrency = convertMinorCurrency(
+        booking.totalPaidMinor,
+        booking.currency,
+        wallet.currency,
+      );
+      const candidateDebit = Math.min(wallet.availableMinor, requiredInWalletCurrency);
+      if (candidateDebit > 0) {
+        const debited = await tx.wallet.updateMany({
+          where: { id: wallet.id, availableMinor: { gte: candidateDebit } },
+          data: { availableMinor: { decrement: candidateDebit } },
         });
-        await tx.ledgerEntry.create({
-          data: {
-            walletId: wallet.id,
-            bookingId: booking.id,
-            entryType: 'BOOKING_PAYMENT',
-            direction: 'DEBIT',
-            amountMinor: walletDebitedMinor,
-            currency: booking.currency,
-            description: `Wallet applied for booking ${booking.bookingCode}`,
-          },
-        });
+        if (debited.count > 0) {
+          walletDebitedMinor = candidateDebit;
+          bookingCurrencyDebitMinor = convertMinorCurrency(
+            candidateDebit,
+            wallet.currency,
+            booking.currency,
+          );
+          await tx.ledgerEntry.create({
+            data: {
+              walletId: wallet.id,
+              bookingId: booking.id,
+              entryType: 'BOOKING_PAYMENT',
+              direction: 'DEBIT',
+              amountMinor: walletDebitedMinor,
+              currency: wallet.currency,
+              description: `Wallet applied for booking ${booking.bookingCode}`,
+            },
+          });
+        }
       }
     }
 
@@ -250,9 +269,15 @@ export async function finalizeConfirmedBookingEscrow(params: {
       },
     });
 
+    const teacherNetInWalletCurrency = convertMinorCurrency(
+      booking.teacherNetMinor,
+      booking.currency,
+      teacherWallet.currency,
+    );
+
     await tx.wallet.update({
       where: { id: teacherWallet.id },
-      data: { pendingEscrowMinor: { increment: booking.teacherNetMinor } },
+      data: { pendingEscrowMinor: { increment: teacherNetInWalletCurrency } },
     });
 
     await tx.ledgerEntry.create({
@@ -261,8 +286,8 @@ export async function finalizeConfirmedBookingEscrow(params: {
         bookingId: booking.id,
         entryType: 'ESCROW_HOLD',
         direction: 'CREDIT',
-        amountMinor: booking.teacherNetMinor,
-        currency: booking.currency,
+        amountMinor: teacherNetInWalletCurrency,
+        currency: teacherWallet.currency,
         description: `Escrow held for ${booking.bookingCode} (${booking.subject.name})`,
       },
     });
@@ -279,7 +304,11 @@ export async function finalizeConfirmedBookingEscrow(params: {
         currency: booking.currency,
         status: 'CAPTURED_IN_ESCROW',
         idempotencyKey: params.idempotencyKey,
-        metadata: { walletDebitedMinor },
+        metadata: {
+          walletDebitedMinor,
+          walletCurrency,
+          bookingCurrencyDebitMinor,
+        },
       },
     });
 
@@ -353,6 +382,122 @@ export async function finalizeConfirmedBookingEscrow(params: {
   });
 }
 
+export async function releaseEscrowOnCompletionTx(
+  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  params: {
+    bookingId: string;
+    actorId: string;
+    actorRole: string;
+    ipAddress?: string;
+    userAgent?: string;
+  },
+) {
+  await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${params.bookingId} FOR UPDATE`;
+
+  const booking = await tx.booking.findUnique({
+    where: { id: params.bookingId },
+    include: { teacher: true, student: true },
+  });
+
+  if (!booking) throw new Error('BOOKING_NOT_FOUND');
+  if (booking.escrowStatus !== 'HELD_IN_ESCROW') {
+    throw new Error('ESCROW_NOT_HELD');
+  }
+
+  const teacherWallet = await tx.wallet.upsert({
+    where: { userId: booking.teacher.userId },
+    update: {},
+    create: { userId: booking.teacher.userId, currency: booking.currency },
+  });
+
+  const teacherNetInWalletCurrency = convertMinorCurrency(
+    booking.teacherNetMinor,
+    booking.currency,
+    teacherWallet.currency,
+  );
+  const commissionInWalletCurrency = convertMinorCurrency(
+    booking.platformCommissionMinor,
+    booking.currency,
+    teacherWallet.currency,
+  );
+
+  const decrementPending = Math.min(
+    teacherWallet.pendingEscrowMinor,
+    teacherNetInWalletCurrency,
+  );
+
+  await tx.wallet.update({
+    where: { id: teacherWallet.id },
+    data: {
+      pendingEscrowMinor: { decrement: decrementPending },
+      availableMinor: { increment: teacherNetInWalletCurrency },
+    },
+  });
+
+  await tx.ledgerEntry.createMany({
+    data: [
+      {
+        walletId: teacherWallet.id,
+        bookingId: booking.id,
+        entryType: 'ESCROW_RELEASE',
+        direction: 'CREDIT',
+        amountMinor: teacherNetInWalletCurrency,
+        currency: teacherWallet.currency,
+        description: `Session payout released for ${booking.bookingCode}`,
+      },
+      {
+        walletId: teacherWallet.id,
+        bookingId: booking.id,
+        entryType: 'PLATFORM_COMMISSION',
+        direction: 'DEBIT',
+        amountMinor: commissionInWalletCurrency,
+        currency: teacherWallet.currency,
+        description: `Platform commission for ${booking.bookingCode}`,
+      },
+    ],
+  });
+
+  const hoursDelivered = (booking.durationMinutes * booking.sessionCount) / 60;
+  await tx.teacherProfile.update({
+    where: { id: booking.teacherId },
+    data: { totalCompletedHours: { increment: hoursDelivered } },
+  });
+
+  const updated = await tx.booking.update({
+    where: { id: booking.id },
+    data: {
+      status: 'COMPLETED',
+      escrowStatus: 'RELEASED_TO_TEACHER',
+      completedAt: new Date(),
+    },
+  });
+
+  await tx.notification.create({
+    data: {
+      userId: booking.teacher.userId,
+      title: 'Escrow Released to Wallet',
+      body: `Earnings for ${booking.bookingCode} are now available for payout.`,
+      link: '/teacher',
+    },
+  });
+
+  await writeAuditLog(tx, {
+    actorId: params.actorId,
+    actorRole: params.actorRole,
+    action: 'ESCROW_RELEASED',
+    targetType: 'Booking',
+    targetId: booking.id,
+    ipAddress: params.ipAddress,
+    userAgent: params.userAgent,
+    metadata: {
+      teacherNetMinor: booking.teacherNetMinor,
+      commissionMinor: booking.platformCommissionMinor,
+    },
+  });
+
+  return updated;
+}
+
 export async function releaseEscrowOnCompletion(params: {
   bookingId: string;
   actorId: string;
@@ -360,97 +505,5 @@ export async function releaseEscrowOnCompletion(params: {
   ipAddress?: string;
   userAgent?: string;
 }) {
-  return prisma.$transaction(async (tx) => {
-    const booking = await tx.booking.findUnique({
-      where: { id: params.bookingId },
-      include: { teacher: true, student: true },
-    });
-
-    if (!booking) throw new Error('BOOKING_NOT_FOUND');
-    if (booking.escrowStatus !== 'HELD_IN_ESCROW') {
-      throw new Error('ESCROW_NOT_HELD');
-    }
-
-    const teacherWallet = await tx.wallet.upsert({
-      where: { userId: booking.teacher.userId },
-      update: {},
-      create: { userId: booking.teacher.userId, currency: booking.currency },
-    });
-
-    const decrementPending = Math.min(
-      teacherWallet.pendingEscrowMinor,
-      booking.teacherNetMinor,
-    );
-
-    await tx.wallet.update({
-      where: { id: teacherWallet.id },
-      data: {
-        pendingEscrowMinor: { decrement: decrementPending },
-        availableMinor: { increment: booking.teacherNetMinor },
-      },
-    });
-
-    await tx.ledgerEntry.createMany({
-      data: [
-        {
-          walletId: teacherWallet.id,
-          bookingId: booking.id,
-          entryType: 'ESCROW_RELEASE',
-          direction: 'CREDIT',
-          amountMinor: booking.teacherNetMinor,
-          currency: booking.currency,
-          description: `Session payout released for ${booking.bookingCode}`,
-        },
-        {
-          walletId: teacherWallet.id,
-          bookingId: booking.id,
-          entryType: 'PLATFORM_COMMISSION',
-          direction: 'DEBIT',
-          amountMinor: booking.platformCommissionMinor,
-          currency: booking.currency,
-          description: `Platform commission for ${booking.bookingCode}`,
-        },
-      ],
-    });
-
-    const hoursDelivered = (booking.durationMinutes * booking.sessionCount) / 60;
-    await tx.teacherProfile.update({
-      where: { id: booking.teacherId },
-      data: { totalCompletedHours: { increment: hoursDelivered } },
-    });
-
-    const updated = await tx.booking.update({
-      where: { id: booking.id },
-      data: {
-        status: 'COMPLETED',
-        escrowStatus: 'RELEASED_TO_TEACHER',
-        completedAt: new Date(),
-      },
-    });
-
-    await tx.notification.create({
-      data: {
-        userId: booking.teacher.userId,
-        title: 'Escrow Released to Wallet',
-        body: `Earnings for ${booking.bookingCode} are now available for payout.`,
-        link: '/teacher',
-      },
-    });
-
-    await writeAuditLog(tx, {
-      actorId: params.actorId,
-      actorRole: params.actorRole,
-      action: 'ESCROW_RELEASED',
-      targetType: 'Booking',
-      targetId: booking.id,
-      ipAddress: params.ipAddress,
-      userAgent: params.userAgent,
-      metadata: {
-        teacherNetMinor: booking.teacherNetMinor,
-        commissionMinor: booking.platformCommissionMinor,
-      },
-    });
-
-    return updated;
-  });
+  return prisma.$transaction((tx) => releaseEscrowOnCompletionTx(tx, params));
 }

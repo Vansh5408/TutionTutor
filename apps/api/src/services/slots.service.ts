@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
-import { prisma } from '../lib/prisma.js';
+import { prismaRead } from '../lib/db.js';
+import { withDbCircuitBreaker } from '../lib/resilience.js';
 
 const BUFFER_MINUTES = 15;
 
@@ -15,7 +16,10 @@ export async function getTeacherAvailableSlots(
   durationMinutes: number,
 ): Promise<AvailableSlot[]> {
   const parsedDate = new Date(`${dateStr}T00:00:00.000Z`);
-  if (Number.isNaN(parsedDate.getTime())) {
+  if (
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString().slice(0, 10) !== dateStr
+  ) {
     throw new Error('Invalid date format');
   }
 
@@ -23,24 +27,26 @@ export async function getTeacherAvailableSlots(
   const dayStart = new Date(`${dateStr}T00:00:00.000Z`);
   const dayEnd = new Date(`${dateStr}T23:59:59.999Z`);
 
-  const [rules, exceptions, activeBookings] = await Promise.all([
-    prisma.availabilityRule.findMany({
-      where: { teacherId, dayOfWeek, isActive: true },
-      orderBy: { startMinute: 'asc' },
-    }),
-    prisma.availabilityException.findMany({
-      where: { teacherId, date: dateStr },
-    }),
-    prisma.booking.findMany({
-      where: {
-        teacherId,
-        status: { in: ['PENDING_PAYMENT', 'CONFIRMED', 'IN_PROGRESS'] },
-        startTime: { lt: dayEnd },
-        endTime: { gt: dayStart },
-      },
-      select: { startTime: true, endTime: true },
-    }),
-  ]);
+  const [rules, exceptions, activeBookings] = await withDbCircuitBreaker(() =>
+    Promise.all([
+      prismaRead.availabilityRule.findMany({
+        where: { teacherId, dayOfWeek, isActive: true },
+        orderBy: { startMinute: 'asc' },
+      }),
+      prismaRead.availabilityException.findMany({
+        where: { teacherId, date: dateStr },
+      }),
+      prismaRead.booking.findMany({
+        where: {
+          teacherId,
+          status: { in: ['PENDING_PAYMENT', 'CONFIRMED', 'IN_PROGRESS'] },
+          startTime: { lt: dayEnd },
+          endTime: { gt: dayStart },
+        },
+        select: { startTime: true, endTime: true },
+      }),
+    ]),
+  );
 
   if (exceptions.some((ex) => ex.isUnavailable && ex.startMinute == null)) {
     return [];
@@ -116,7 +122,16 @@ export async function assertNoBookingOverlapTx(
   teacherId: string,
   startTime: Date,
   endTime: Date,
+  excludeBookingId?: string,
 ): Promise<void> {
+  if (
+    Number.isNaN(startTime.getTime()) ||
+    Number.isNaN(endTime.getTime()) ||
+    startTime >= endTime
+  ) {
+    throw new Error('INVALID_TIME_RANGE');
+  }
+
   // Lock teacher row inside serializable transaction to serialize concurrent slot checks
   await tx.$queryRaw`SELECT id FROM "TeacherProfile" WHERE id = ${teacherId} FOR UPDATE`;
 
@@ -127,6 +142,7 @@ export async function assertNoBookingOverlapTx(
   const conflict = await tx.booking.findFirst({
     where: {
       teacherId,
+      ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
       status: { in: ['PENDING_PAYMENT', 'CONFIRMED', 'IN_PROGRESS'] },
       startTime: { lt: checkEnd },
       endTime: { gt: checkStart },

@@ -26,7 +26,13 @@ import {
   verifyRefreshToken,
 } from '../../lib/jwt.js';
 import { writeAuditLog } from '../../lib/audit.js';
-import { COOKIE_NAMES, requireAuth } from '../../middleware/auth.js';
+import { invalidateAdminCaches } from '../../lib/cache.js';
+import {
+  COOKIE_NAMES,
+  invalidateAuthUserCache,
+  requireAuth,
+} from '../../middleware/auth.js';
+import { enqueueNotificationEmail } from '../../services/mailer.service.js';
 
 const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -143,6 +149,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         return created;
       });
 
+      await invalidateAdminCaches();
+      enqueueNotificationEmail({
+        to: user.email,
+        subject: 'Welcome to TutorPulse',
+        text: `Hi ${user.name}, your ${user.role.toLowerCase()} account is ready.`,
+      });
+
       return reply.code(201).send({
         user: {
           id: user.id,
@@ -227,6 +240,15 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         }
         const secret = decryptSensitiveText(user.totpSecretEncrypted);
         if (!verifyTotpCode(secret, totpCode)) {
+          const nextAttempts = user.failedLoginAttempts + 1;
+          const lockMinutes = nextAttempts >= 5 ? Math.min(60, 5 * 2 ** (nextAttempts - 5)) : 0;
+          await prisma.user.update({
+            where: { id: user.id },
+            data: {
+              failedLoginAttempts: nextAttempts,
+              lockedUntil: lockMinutes > 0 ? new Date(Date.now() + lockMinutes * 60 * 1000) : null,
+            },
+          });
           return reply.code(401).send({
             code: 'INVALID_TOTP',
             message: 'Invalid two-factor authentication code.',
@@ -339,7 +361,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         include: { user: true },
       });
 
-      if (!record || record.expiresAt <= new Date()) {
+      if (!record || record.userId !== claims.sub || record.expiresAt <= new Date()) {
         clearAuthCookies(reply);
         return reply.code(401).send({
           code: 'REFRESH_EXPIRED',
@@ -431,8 +453,10 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   );
 
   app.post('/api/v1/auth/logout', async (request, reply) => {
-    const bodyToken = (request.body as { refreshToken?: string } | undefined)?.refreshToken;
-    const rawRefresh = bodyToken ?? request.cookies?.[COOKIE_NAMES.refreshToken];
+    const parsed = refreshSchema.safeParse(request.body ?? {});
+    const rawRefresh =
+      (parsed.success ? parsed.data.refreshToken : undefined) ??
+      request.cookies?.[COOKIE_NAMES.refreshToken];
 
     if (rawRefresh) {
       await prisma.refreshToken.updateMany({
@@ -444,6 +468,90 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     clearAuthCookies(reply);
     return reply.send({ ok: true });
   });
+
+  app.get(
+    '/api/v1/auth/sessions',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const currentCookieToken = request.cookies?.[COOKIE_NAMES.refreshToken];
+      const currentTokenHash = currentCookieToken ? sha256Hex(currentCookieToken) : null;
+
+      const rows = await prisma.refreshToken.findMany({
+        where: {
+          userId: request.authUser!.id,
+          expiresAt: { gt: new Date() },
+          replacedByTokenId: null,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+        select: {
+          id: true,
+          deviceLabel: true,
+          ipAddress: true,
+          userAgent: true,
+          createdAt: true,
+          expiresAt: true,
+          revokedAt: true,
+          tokenHash: true,
+        },
+      });
+
+      const sessions = rows.map(({ tokenHash, ...rest }) => ({
+        ...rest,
+        isCurrent: currentTokenHash ? tokenHash === currentTokenHash : false,
+      }));
+
+      return reply.send({ sessions });
+    },
+  );
+
+  app.delete(
+    '/api/v1/auth/sessions/:sessionId',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { sessionId } = request.params as { sessionId: string };
+      const existing = await prisma.refreshToken.findUnique({
+        where: { id: sessionId },
+        select: { id: true, userId: true, tokenFamilyId: true, revokedAt: true },
+      });
+
+      if (!existing) {
+        return reply.code(404).send({
+          code: 'SESSION_NOT_FOUND',
+          message: 'Session not found.',
+        });
+      }
+
+      if (existing.userId !== request.authUser!.id) {
+        return reply.code(403).send({
+          code: 'FORBIDDEN',
+          message: 'You do not have permission to revoke this session.',
+        });
+      }
+
+      await prisma.$transaction(async (tx) => {
+        await tx.refreshToken.updateMany({
+          where: {
+            tokenFamilyId: existing.tokenFamilyId,
+            userId: request.authUser!.id,
+            revokedAt: null,
+          },
+          data: { revokedAt: new Date() },
+        });
+        await writeAuditLog(tx, {
+          actorId: request.authUser!.id,
+          actorRole: request.authUser!.role,
+          action: 'USER_SESSION_REVOKED',
+          targetType: 'RefreshToken',
+          targetId: sessionId,
+          ipAddress: request.ip,
+          userAgent: request.headers['user-agent'],
+        });
+      });
+
+      return reply.send({ ok: true, sessionId });
+    },
+  );
 
   app.post(
     '/api/v1/auth/logout-all',
@@ -466,6 +574,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         });
       });
 
+      await invalidateAuthUserCache(userId);
       clearAuthCookies(reply);
       return reply.send({ ok: true, message: 'All active sessions revoked.' });
     },
@@ -547,6 +656,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         });
       });
 
+      await invalidateAuthUserCache(user.id);
+      enqueueNotificationEmail({
+        to: user.email,
+        subject: 'TutorPulse Security Notice: Password Changed',
+        text: 'Your TutorPulse password was updated and all active sessions were rotated.',
+      });
+
       return reply.send({ ok: true, message: 'Password updated and sessions rotated.' });
     },
   );
@@ -600,11 +716,22 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { totpEnabled: true },
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: user.id },
+          data: { totpEnabled: true },
+        });
+        await writeAuditLog(tx, {
+          actorId: user.id,
+          actorRole: user.role,
+          action: 'USER_TOTP_ENABLED',
+          targetType: 'User',
+          targetId: user.id,
+          ipAddress: request.ip,
+        });
       });
 
+      await invalidateAuthUserCache(user.id);
       return reply.send({ ok: true, totpEnabled: true });
     },
   );
@@ -613,10 +740,21 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     '/api/v1/auth/totp/disable',
     { preHandler: requireAuth },
     async (request, reply) => {
-      await prisma.user.update({
-        where: { id: request.authUser!.id },
-        data: { totpEnabled: false, totpSecretEncrypted: null },
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: request.authUser!.id },
+          data: { totpEnabled: false, totpSecretEncrypted: null },
+        });
+        await writeAuditLog(tx, {
+          actorId: request.authUser!.id,
+          actorRole: request.authUser!.role,
+          action: 'USER_TOTP_DISABLED',
+          targetType: 'User',
+          targetId: request.authUser!.id,
+          ipAddress: request.ip,
+        });
       });
+      await invalidateAuthUserCache(request.authUser!.id);
       return reply.send({ ok: true, totpEnabled: false });
     },
   );

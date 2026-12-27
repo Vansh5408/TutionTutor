@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import {
+  bookingQuoteSchema,
   calculateBookingQuote,
   calculateCancellationRefund,
   cancelBookingSchema,
@@ -12,33 +13,59 @@ import {
   createDisputeSchema,
   DEFAULT_POLICY,
   maskContactDetails,
+  rescheduleBookingSchema,
   reviewSchema,
   sessionNoteSchema,
+  validatePromoSchema,
   verifyBookingOtpSchema,
 } from '@tutorpulse/shared';
-import { prisma } from '../../lib/prisma.js';
+import { prismaRead, prismaWrite } from '../../lib/db.js';
 import { sha256Hex, timingSafeEqualString } from '../../lib/crypto.js';
-import { writeAuditLog } from '../../lib/audit.js';
+import { enqueueAuditLog, writeAuditLog } from '../../lib/audit.js';
+import {
+  appCache,
+  invalidateAdminCaches,
+  invalidateTeacherCaches,
+  invalidateTeacherSlotsCache,
+} from '../../lib/cache.js';
+import { withDbCircuitBreaker } from '../../lib/resilience.js';
 import { requireAuth, requireRoles } from '../../middleware/auth.js';
 import { runWithIdempotency } from '../../services/idempotency.js';
 import { assertNoBookingOverlapTx } from '../../services/slots.service.js';
 import {
+  enqueueNotificationEmail,
+  enqueueNotificationFanout,
+} from '../../services/mailer.service.js';
+import {
   finalizeConfirmedBookingEscrow,
   getPaymentAdapter,
   releaseEscrowOnCompletion,
+  releaseEscrowOnCompletionTx,
 } from '../../services/payment.service.js';
 
 async function getPlatformPolicy() {
-  const settings = await prisma.platformSetting.findUnique({
-    where: { id: 'default' },
-  });
-  return (
-    settings ?? {
-      platformCommissionBps: DEFAULT_POLICY.platformCommissionBps,
-      fullRefundHours: DEFAULT_POLICY.fullRefundHours,
-      partialRefundMinHours: DEFAULT_POLICY.partialRefundMinHours,
-      partialRefundFeeBps: DEFAULT_POLICY.partialRefundFeeBps,
-    }
+  return appCache.getOrSetValue(
+    'config:platform-setting',
+    async () => {
+      const settings = await withDbCircuitBreaker(() =>
+        prismaRead.platformSetting.findUnique({
+          where: { id: 'default' },
+        }),
+      );
+      return (
+        settings ?? {
+          platformCommissionBps: DEFAULT_POLICY.platformCommissionBps,
+          fullRefundHours: DEFAULT_POLICY.fullRefundHours,
+          partialRefundMinHours: DEFAULT_POLICY.partialRefundMinHours,
+          partialRefundFeeBps: DEFAULT_POLICY.partialRefundFeeBps,
+        }
+      );
+    },
+    {
+      ttlMs: 60_000,
+      l1TtlMs: 30_000,
+      tags: ['settings'],
+    },
   );
 }
 
@@ -49,13 +76,15 @@ async function computeQuoteForRequest(input: {
   currency: 'INR' | 'USD';
   promoCode?: string;
 }) {
-  const [teacher, policy] = await Promise.all([
-    prisma.teacherProfile.findUnique({
-      where: { id: input.teacherId },
-      include: { user: { select: { status: true } } },
-    }),
-    getPlatformPolicy(),
-  ]);
+            const [teacher, policy] = await withDbCircuitBreaker(() =>
+    Promise.all([
+      prismaRead.teacherProfile.findUnique({
+        where: { id: input.teacherId },
+        include: { user: { select: { status: true } } },
+      }),
+      getPlatformPolicy(),
+    ]),
+  );
 
   if (!teacher || teacher.kycStatus !== 'APPROVED' || teacher.user.status !== 'ACTIVE') {
     throw new Error('TEACHER_UNAVAILABLE');
@@ -87,7 +116,7 @@ async function computeQuoteForRequest(input: {
   } | null = null;
 
   if (input.promoCode) {
-    promoRecord = await prisma.promoCode.findUnique({
+    promoRecord = await prismaRead.promoCode.findUnique({
       where: { code: input.promoCode.toUpperCase() },
     });
     if (
@@ -108,7 +137,21 @@ async function computeQuoteForRequest(input: {
     commissionBps: policy.platformCommissionBps,
   });
 
-  if (promoRecord && initialQuote.studentTotalMinor < promoRecord.minOrderMinor) {
+  // PromoCode amounts (minOrderMinor, maxDiscountMinor, FLAT value) are stored in INR minor units
+  const minOrderInCurrency = promoRecord
+    ? convertMinorCurrency(promoRecord.minOrderMinor, 'INR', input.currency)
+    : 0;
+  const maxDiscountInCurrency =
+    promoRecord?.maxDiscountMinor !== null && promoRecord?.maxDiscountMinor !== undefined
+      ? convertMinorCurrency(promoRecord.maxDiscountMinor, 'INR', input.currency)
+      : undefined;
+  const promoValueInCurrency = promoRecord
+    ? promoRecord.discountType === 'FLAT'
+      ? convertMinorCurrency(promoRecord.value, 'INR', input.currency)
+      : promoRecord.value
+    : undefined;
+
+  if (promoRecord && initialQuote.studentTotalMinor < minOrderInCurrency) {
     throw new Error('PROMO_MIN_ORDER_NOT_MET');
   }
 
@@ -120,8 +163,8 @@ async function computeQuoteForRequest(input: {
     promoType: promoRecord
       ? (promoRecord.discountType as 'PERCENT' | 'FLAT')
       : undefined,
-    promoValue: promoRecord?.value,
-    promoMaxDiscountMinor: promoRecord?.maxDiscountMinor ?? undefined,
+    promoValue: promoValueInCurrency,
+    promoMaxDiscountMinor: maxDiscountInCurrency,
     commissionBps: policy.platformCommissionBps,
   });
 
@@ -163,8 +206,131 @@ function sanitizeBookingForViewer(
 }
 
 export async function bookingRoutes(app: FastifyInstance): Promise<void> {
+  app.post(
+    '/api/v1/promos/validate',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const parsed = validatePromoSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          code: 'VALIDATION_ERROR',
+          message: 'Enter a valid promo code to preview.',
+          details: parsed.error.flatten(),
+        });
+      }
+
+      const data = parsed.data;
+      const promo = await prismaRead.promoCode.findUnique({
+        where: { code: data.code.toUpperCase() },
+      });
+
+      if (!promo || !promo.isActive) {
+        return reply.send({
+          valid: false,
+          code: 'INVALID_PROMO',
+          message: 'Promo code is invalid or inactive.',
+          discountMinor: 0,
+        });
+      }
+
+      if (promo.expiresAt && promo.expiresAt < new Date()) {
+        return reply.send({
+          valid: false,
+          code: 'PROMO_EXPIRED',
+          message: 'This promo code has expired.',
+          discountMinor: 0,
+        });
+      }
+
+      if (promo.usedCount >= promo.maxUses) {
+        return reply.send({
+          valid: false,
+          code: 'PROMO_EXHAUSTED',
+          message: 'This promo code has reached its redemption limit.',
+          discountMinor: 0,
+        });
+      }
+
+      const targetCurrency = data.currency ?? 'INR';
+      let orderAmountMinor = data.orderAmountMinor;
+      if (orderAmountMinor === undefined && data.teacherId && data.durationMinutes) {
+        try {
+          const base = await computeQuoteForRequest({
+            teacherId: data.teacherId,
+            durationMinutes: data.durationMinutes,
+            sessionCount: data.sessionCount ?? 1,
+            currency: targetCurrency,
+          });
+          orderAmountMinor = base.quote.studentTotalMinor;
+        } catch (err) {
+          const errCode = err instanceof Error ? err.message : 'QUOTE_FAILED';
+          return reply.code(400).send({
+            code: errCode,
+            message: errCode.replace(/_/g, ' '),
+          });
+        }
+      }
+
+      const minOrderInCurrency = convertMinorCurrency(
+        promo.minOrderMinor,
+        'INR',
+        targetCurrency,
+      );
+      const maxDiscountInCurrency =
+        promo.maxDiscountMinor !== null && promo.maxDiscountMinor !== undefined
+          ? convertMinorCurrency(promo.maxDiscountMinor, 'INR', targetCurrency)
+          : null;
+      const promoValueInCurrency =
+        promo.discountType === 'FLAT'
+          ? convertMinorCurrency(promo.value, 'INR', targetCurrency)
+          : promo.value;
+
+      if (orderAmountMinor !== undefined && orderAmountMinor < minOrderInCurrency) {
+        return reply.send({
+          valid: false,
+          code: 'PROMO_MIN_ORDER_NOT_MET',
+          message: 'Order total does not meet the minimum amount for this promo code.',
+          minOrderMinor: minOrderInCurrency,
+          currency: targetCurrency,
+          discountMinor: 0,
+        });
+      }
+
+      let discountMinor = 0;
+      let finalTotalMinor = orderAmountMinor ?? 0;
+      if (orderAmountMinor !== undefined && orderAmountMinor > 0) {
+        const preview = calculateBookingQuote({
+          hourlyRateMinor: orderAmountMinor,
+          durationMinutes: 60,
+          sessionCount: 1,
+          promoType: promo.discountType as 'PERCENT' | 'FLAT',
+          promoValue: promoValueInCurrency,
+          promoMaxDiscountMinor: maxDiscountInCurrency ?? undefined,
+        });
+        discountMinor = preview.promoDiscountMinor;
+        finalTotalMinor = preview.studentTotalMinor;
+      }
+
+      return reply.send({
+        valid: true,
+        currency: targetCurrency,
+        promo: {
+          code: promo.code,
+          discountType: promo.discountType,
+          value: promoValueInCurrency,
+          maxDiscountMinor: maxDiscountInCurrency,
+          minOrderMinor: minOrderInCurrency,
+          expiresAt: promo.expiresAt,
+        },
+        discountMinor,
+        finalTotalMinor,
+        message: 'Promo code is valid and ready to apply!',
+      });
+    },
+  );
+
   app.post('/api/v1/bookings/quote', async (request, reply) => {
-    const parsed = createBookingSchema.safeParse(request.body);
+    const parsed = bookingQuoteSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({
         code: 'VALIDATION_ERROR',
@@ -215,7 +381,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         userId,
         'POST /api/v1/bookings',
         async () => {
-          const studentProfile = await prisma.studentProfile.findUnique({
+          const studentProfile = await prismaRead.studentProfile.findUnique({
             where: { userId },
           });
           if (!studentProfile) {
@@ -261,6 +427,25 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
             };
           }
 
+          const teacherSubject = await prismaRead.teacherSubject.findUnique({
+            where: {
+              teacherId_subjectId: {
+                teacherId: teacher.id,
+                subjectId: data.subjectId,
+              },
+            },
+            include: { subject: { select: { isActive: true } } },
+          });
+          if (!teacherSubject || !teacherSubject.subject.isActive) {
+            return {
+              statusCode: 400,
+              body: {
+                code: 'TEACHER_SUBJECT_MISMATCH',
+                message: 'Selected teacher does not offer this active subject.',
+              },
+            };
+          }
+
           const startTime = new Date(data.startTime);
           if (startTime.getTime() <= Date.now() + 15 * 60 * 1000) {
             return {
@@ -276,7 +461,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
           );
 
           try {
-            const booking = await prisma.$transaction(
+            const booking = await prismaWrite.$transaction(
               async (tx) => {
                 await assertNoBookingOverlapTx(
                   tx,
@@ -286,10 +471,17 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
                 );
 
                 if (promoRecord) {
-                  await tx.promoCode.update({
-                    where: { id: promoRecord.id },
+                  const promoUpdated = await tx.promoCode.updateMany({
+                    where: {
+                      id: promoRecord.id,
+                      isActive: true,
+                      usedCount: { lt: promoRecord.maxUses },
+                    },
                     data: { usedCount: { increment: 1 } },
                   });
+                  if (promoUpdated.count === 0) {
+                    throw new Error('INVALID_PROMO');
+                  }
                 }
 
                 const bookingCode = `TP-${new Date().getFullYear()}-${crypto
@@ -333,6 +525,11 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
               { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
             );
 
+            await Promise.all([
+              invalidateTeacherSlotsCache(teacher.id),
+              invalidateAdminCaches(),
+            ]);
+
             return { statusCode: 201, body: { booking } };
           } catch (err) {
             if (err instanceof Error && err.message === 'SLOT_ALREADY_BOOKED') {
@@ -341,6 +538,15 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
                 body: {
                   code: 'SLOT_ALREADY_BOOKED',
                   message: 'This time slot was just reserved. Please pick another slot.',
+                },
+              };
+            }
+            if (err instanceof Error && err.message === 'INVALID_PROMO') {
+              return {
+                statusCode: 400,
+                body: {
+                  code: 'INVALID_PROMO',
+                  message: 'Promo code is no longer valid or has reached its usage limit.',
                 },
               };
             }
@@ -363,7 +569,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
             ? { teacher: { userId: user.id } }
             : { student: { userId: user.id } };
 
-      const bookings = await prisma.booking.findMany({
+      const bookings = await prismaRead.booking.findMany({
         where,
         orderBy: { startTime: 'desc' },
         take: 100,
@@ -406,7 +612,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
       const { id } = request.params as { id: string };
       const user = request.authUser!;
 
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: {
           subject: true,
@@ -476,7 +682,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         userId,
         `POST /api/v1/bookings/${id}/checkout`,
         async () => {
-          const booking = await prisma.booking.findUnique({
+          const booking = await prismaRead.booking.findUnique({
             where: { id },
             include: { student: true },
           });
@@ -530,6 +736,17 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
             userAgent: request.headers['user-agent'],
           });
 
+          await Promise.all([
+            invalidateTeacherSlotsCache(booking.teacherId),
+            invalidateAdminCaches(),
+          ]);
+
+          enqueueNotificationEmail({
+            to: request.authUser!.email,
+            subject: `Booking Confirmed (${booking.bookingCode})`,
+            text: `Your booking ${booking.bookingCode} is confirmed and held securely in escrow.`,
+          });
+
           return {
             statusCode: 200,
             body: {
@@ -558,90 +775,130 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const booking = await prisma.booking.findUnique({
-        where: { id },
-        include: { teacher: true, otps: true },
-      });
+      const user = request.authUser!;
+      const submittedHash = sha256Hex(parsed.data.code);
 
-      if (!booking) {
-        return reply.code(404).send({ code: 'NOT_FOUND', message: 'Booking not found.' });
-      }
-      if (
-        request.authUser!.role !== 'ADMIN' &&
-        booking.teacher.userId !== request.authUser!.id
-      ) {
-        return reply.code(403).send({ code: 'FORBIDDEN', message: 'Not your booking.' });
-      }
-      if (booking.mode !== 'IN_PERSON') {
-        return reply.code(400).send({
-          code: 'INVALID_MODE',
-          message: 'OTP check-in applies only to in-person home tuition.',
+      try {
+        const outcome = await prismaWrite.$transaction(async (tx) => {
+          const booking = await tx.booking.findUnique({
+            where: { id },
+            include: { teacher: true, otps: true },
+          });
+
+          if (!booking) throw new Error('BOOKING_NOT_FOUND');
+          if (user.role !== 'ADMIN' && booking.teacher.userId !== user.id) {
+            throw new Error('FORBIDDEN');
+          }
+          if (booking.mode !== 'IN_PERSON') {
+            throw new Error('INVALID_MODE');
+          }
+          if (!['CONFIRMED', 'IN_PROGRESS'].includes(booking.status)) {
+            throw new Error('INVALID_STATUS');
+          }
+
+          const otpRow = booking.otps.find((o) => o.otpType === parsed.data.otpType);
+          if (!otpRow) throw new Error('OTP_NOT_FOUND');
+
+          await tx.$queryRaw`SELECT id FROM "BookingOtp" WHERE id = ${otpRow.id} FOR UPDATE`;
+          const freshOtp = await tx.bookingOtp.findUnique({ where: { id: otpRow.id } });
+          if (!freshOtp) throw new Error('OTP_NOT_FOUND');
+
+          if (freshOtp.verifiedAt) throw new Error('OTP_ALREADY_USED');
+          if (freshOtp.attempts >= freshOtp.maxAttempts) throw new Error('OTP_LOCKED');
+          if (freshOtp.expiresAt < new Date()) throw new Error('OTP_EXPIRED');
+
+          if (parsed.data.otpType === 'END') {
+            const startOtp = booking.otps.find((o) => o.otpType === 'START');
+            if (!startOtp?.verifiedAt) throw new Error('START_OTP_REQUIRED');
+          }
+
+          if (!timingSafeEqualString(freshOtp.codeHash, submittedHash)) {
+            const updatedOtp = await tx.bookingOtp.update({
+              where: { id: freshOtp.id },
+              data: { attempts: { increment: 1 } },
+            });
+            return {
+              kind: 'INVALID_OTP' as const,
+              attemptsRemaining: Math.max(0, updatedOtp.maxAttempts - updatedOtp.attempts),
+            };
+          }
+
+          await tx.bookingOtp.update({
+            where: { id: freshOtp.id },
+            data: { verifiedAt: new Date() },
+          });
+
+          if (parsed.data.otpType === 'START') {
+            const updated = await tx.booking.update({
+              where: { id: booking.id },
+              data: { status: 'IN_PROGRESS', startedAt: new Date() },
+            });
+            return { kind: 'STARTED' as const, booking: updated };
+          }
+
+          const completed = await releaseEscrowOnCompletionTx(tx, {
+            bookingId: booking.id,
+            actorId: user.id,
+            actorRole: user.role,
+            ipAddress: request.ip,
+            userAgent: request.headers['user-agent'],
+          });
+          return { kind: 'COMPLETED' as const, booking: completed };
         });
-      }
 
-      const otpRow = booking.otps.find((o) => o.otpType === parsed.data.otpType);
-      if (!otpRow) {
-        return reply.code(404).send({ code: 'OTP_NOT_FOUND', message: 'OTP record missing.' });
-      }
-      if (otpRow.verifiedAt) {
-        return reply.code(400).send({ code: 'OTP_ALREADY_USED', message: 'OTP already verified.' });
-      }
-      if (otpRow.attempts >= otpRow.maxAttempts) {
-        return reply.code(429).send({
-          code: 'OTP_LOCKED',
-          message: 'Maximum OTP attempts exceeded. Contact Admin support.',
-        });
-      }
-      if (otpRow.expiresAt < new Date()) {
-        return reply.code(400).send({ code: 'OTP_EXPIRED', message: 'OTP has expired.' });
-      }
-
-      if (parsed.data.otpType === 'END') {
-        const startOtp = booking.otps.find((o) => o.otpType === 'START');
-        if (!startOtp?.verifiedAt) {
+        if (outcome.kind === 'INVALID_OTP') {
           return reply.code(400).send({
-            code: 'START_OTP_REQUIRED',
-            message: 'Verify the arrival Start OTP before entering the End OTP.',
+            code: 'INVALID_OTP',
+            message: 'Incorrect 6-digit OTP code.',
+            attemptsRemaining: outcome.attemptsRemaining,
           });
         }
-      }
 
-      const submittedHash = sha256Hex(parsed.data.code);
-      if (!timingSafeEqualString(otpRow.codeHash, submittedHash)) {
-        await prisma.bookingOtp.update({
-          where: { id: otpRow.id },
-          data: { attempts: { increment: 1 } },
+        if (outcome.kind === 'STARTED') {
+          return reply.send({
+            booking: outcome.booking,
+            message: 'Arrival verified. Session started!',
+          });
+        }
+
+        await Promise.all([
+          invalidateTeacherCaches(outcome.booking.teacherId),
+          invalidateAdminCaches(),
+        ]);
+
+        return reply.send({
+          booking: outcome.booking,
+          message: 'Completion OTP verified. Escrow released to your wallet!',
         });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'OTP_ERROR';
+        if (msg === 'BOOKING_NOT_FOUND' || msg === 'OTP_NOT_FOUND') {
+          return reply.code(404).send({
+            code: msg,
+            message: msg === 'BOOKING_NOT_FOUND' ? 'Booking not found.' : 'OTP record missing.',
+          });
+        }
+        if (msg === 'FORBIDDEN') {
+          return reply.code(403).send({ code: 'FORBIDDEN', message: 'Not your booking.' });
+        }
+        if (msg === 'OTP_LOCKED') {
+          return reply.code(429).send({
+            code: 'OTP_LOCKED',
+            message: 'Maximum OTP attempts exceeded. Contact Admin support.',
+          });
+        }
+        const messageMap: Record<string, string> = {
+          INVALID_MODE: 'OTP check-in applies only to in-person home tuition.',
+          INVALID_STATUS: 'OTP can only be verified on confirmed or active bookings.',
+          OTP_ALREADY_USED: 'OTP already verified.',
+          OTP_EXPIRED: 'OTP has expired.',
+          START_OTP_REQUIRED: 'Verify the arrival Start OTP before entering the End OTP.',
+        };
         return reply.code(400).send({
-          code: 'INVALID_OTP',
-          message: 'Incorrect 6-digit OTP code.',
+          code: msg,
+          message: messageMap[msg] ?? 'OTP verification failed.',
         });
       }
-
-      await prisma.bookingOtp.update({
-        where: { id: otpRow.id },
-        data: { verifiedAt: new Date() },
-      });
-
-      if (parsed.data.otpType === 'START') {
-        const updated = await prisma.booking.update({
-          where: { id: booking.id },
-          data: { status: 'IN_PROGRESS', startedAt: new Date() },
-        });
-        return reply.send({ booking: updated, message: 'Arrival verified. Session started!' });
-      }
-
-      const completed = await releaseEscrowOnCompletion({
-        bookingId: booking.id,
-        actorId: request.authUser!.id,
-        actorRole: request.authUser!.role,
-        ipAddress: request.ip,
-        userAgent: request.headers['user-agent'],
-      });
-      return reply.send({
-        booking: completed,
-        message: 'Completion OTP verified. Escrow released to your wallet!',
-      });
     },
   );
 
@@ -650,7 +907,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: requireRoles('TEACHER', 'ADMIN') },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: { teacher: true },
       });
@@ -684,7 +941,203 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         ipAddress: request.ip,
         userAgent: request.headers['user-agent'],
       });
+      await Promise.all([
+        invalidateTeacherCaches(booking.teacherId),
+        invalidateAdminCaches(),
+      ]);
       return reply.send({ booking: completed });
+    },
+  );
+
+  app.post(
+    '/api/v1/bookings/:id/reschedule',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = rescheduleBookingSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          code: 'VALIDATION_ERROR',
+          message: 'Provide a valid ISO start time with timezone offset.',
+          details: parsed.error.flatten(),
+        });
+      }
+
+      const user = request.authUser!;
+      const policy = await getPlatformPolicy();
+      const newStart = new Date(parsed.data.startTime);
+
+      if (newStart.getTime() <= Date.now() + 15 * 60 * 1000) {
+        return reply.code(400).send({
+          code: 'INVALID_START_TIME',
+          message: 'Rescheduled session must start at least 15 minutes in the future.',
+        });
+      }
+
+      try {
+        const updated = await prismaWrite.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${id} FOR UPDATE`;
+
+            const booking = await tx.booking.findUnique({
+              where: { id },
+              include: {
+                student: true,
+                teacher: true,
+                subject: true,
+              },
+            });
+
+            if (!booking) throw new Error('BOOKING_NOT_FOUND');
+
+            const isStudent = booking.student.userId === user.id;
+            const isTeacher = booking.teacher.userId === user.id;
+            const isAdmin = user.role === 'ADMIN';
+            if (!isStudent && !isTeacher && !isAdmin) {
+              throw new Error('FORBIDDEN');
+            }
+
+            if (!['PENDING_PAYMENT', 'CONFIRMED'].includes(booking.status)) {
+              throw new Error('CANNOT_RESCHEDULE_CURRENT_STATUS');
+            }
+
+            if (isStudent && !isTeacher && !isAdmin && booking.status === 'CONFIRMED') {
+              const hoursUntilCurrentStart =
+                (booking.startTime.getTime() - Date.now()) / (60 * 60 * 1000);
+              if (hoursUntilCurrentStart < policy.fullRefundHours) {
+                throw new Error('RESCHEDULE_CUTOFF_PASSED');
+              }
+            }
+
+            const newEnd = new Date(
+              newStart.getTime() + booking.durationMinutes * 60 * 1000,
+            );
+
+            await assertNoBookingOverlapTx(
+              tx,
+              booking.teacherId,
+              newStart,
+              newEnd,
+              booking.id,
+            );
+
+            const previousStartTime = booking.startTime;
+
+            const saved = await tx.booking.update({
+              where: { id: booking.id },
+              data: {
+                startTime: newStart,
+                endTime: newEnd,
+              },
+              include: {
+                subject: true,
+                student: {
+                  include: { user: { select: { id: true, name: true, email: true } } },
+                },
+                teacher: {
+                  include: { user: { select: { id: true, name: true, email: true } } },
+                },
+                otps: {
+                  select: {
+                    id: true,
+                    otpType: true,
+                    devPreviewCode: true,
+                    verifiedAt: true,
+                    attempts: true,
+                    expiresAt: true,
+                  },
+                },
+              },
+            });
+
+            if (booking.mode === 'IN_PERSON') {
+              await tx.bookingOtp.updateMany({
+                where: { bookingId: booking.id, verifiedAt: null },
+                data: {
+                  expiresAt: new Date(newEnd.getTime() + 6 * 60 * 60 * 1000),
+                },
+              });
+            }
+
+            await tx.notification.createMany({
+              data: [
+                {
+                  userId: booking.student.userId,
+                  title: 'Session Rescheduled',
+                  body: `Booking ${booking.bookingCode} (${booking.subject.name}) moved to ${newStart.toISOString()}.`,
+                  link: '/student',
+                },
+                {
+                  userId: booking.teacher.userId,
+                  title: 'Session Rescheduled',
+                  body: `Booking ${booking.bookingCode} (${booking.subject.name}) moved to ${newStart.toISOString()}.`,
+                  link: '/teacher',
+                },
+              ],
+            });
+
+            await writeAuditLog(tx, {
+              actorId: user.id,
+              actorRole: user.role,
+              action: 'BOOKING_RESCHEDULED',
+              targetType: 'Booking',
+              targetId: booking.id,
+              ipAddress: request.ip,
+              userAgent: request.headers['user-agent'],
+              metadata: {
+                previousStartTime: previousStartTime.toISOString(),
+                newStartTime: newStart.toISOString(),
+                reason: parsed.data.reason ?? null,
+              },
+            });
+
+            return saved;
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+
+        await Promise.all([
+          invalidateTeacherSlotsCache(updated.teacherId),
+          invalidateAdminCaches(),
+        ]);
+
+        enqueueNotificationEmail({
+          to: request.authUser!.email,
+          subject: `Session Rescheduled (${updated.bookingCode})`,
+          text: `Your booking ${updated.bookingCode} has been rescheduled to ${updated.startTime.toISOString()}.`,
+        });
+
+        return reply.send({
+          booking: sanitizeBookingForViewer(updated, user.id, user.role),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'RESCHEDULE_FAILED';
+        if (msg === 'BOOKING_NOT_FOUND') {
+          return reply.code(404).send({ code: msg, message: 'Booking not found.' });
+        }
+        if (msg === 'FORBIDDEN') {
+          return reply.code(403).send({ code: msg, message: 'Access denied.' });
+        }
+        if (msg === 'SLOT_ALREADY_BOOKED') {
+          return reply.code(409).send({
+            code: msg,
+            message: 'Teacher already has another session around the selected time.',
+          });
+        }
+        if (msg === 'RESCHEDULE_CUTOFF_PASSED') {
+          return reply.code(400).send({
+            code: msg,
+            message: `Confirmed sessions can only be rescheduled by students at least ${policy.fullRefundHours} hours before start time.`,
+          });
+        }
+        if (msg === 'CANNOT_RESCHEDULE_CURRENT_STATUS') {
+          return reply.code(400).send({
+            code: msg,
+            message: 'Only pending or confirmed bookings can be rescheduled.',
+          });
+        }
+        throw err;
+      }
     },
   );
 
@@ -704,134 +1157,211 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
       const user = request.authUser!;
       const policy = await getPlatformPolicy();
 
-      const result = await prisma.$transaction(async (tx) => {
-        const booking = await tx.booking.findUnique({
-          where: { id },
-          include: { student: true, teacher: true },
-        });
-        if (!booking) throw new Error('BOOKING_NOT_FOUND');
+      try {
+        const result = await prismaWrite.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${id} FOR UPDATE`;
 
-        const isStudent = booking.student.userId === user.id;
-        const isTeacher = booking.teacher.userId === user.id;
-        const isAdmin = user.role === 'ADMIN';
-        if (!isStudent && !isTeacher && !isAdmin) throw new Error('FORBIDDEN');
+          const booking = await tx.booking.findUnique({
+            where: { id },
+            include: { student: true, teacher: true },
+          });
+          if (!booking) throw new Error('BOOKING_NOT_FOUND');
 
-        if (!['PENDING_PAYMENT', 'CONFIRMED'].includes(booking.status)) {
-          throw new Error('CANNOT_CANCEL_CURRENT_STATUS');
-        }
+          const isStudent = booking.student.userId === user.id;
+          const isTeacher = booking.teacher.userId === user.id;
+          const isAdmin = user.role === 'ADMIN';
+          if (!isStudent && !isTeacher && !isAdmin) throw new Error('FORBIDDEN');
 
-        if (booking.status === 'PENDING_PAYMENT') {
+          if (!['PENDING_PAYMENT', 'CONFIRMED'].includes(booking.status)) {
+            throw new Error('CANNOT_CANCEL_CURRENT_STATUS');
+          }
+
+          if (booking.status === 'PENDING_PAYMENT') {
+            const cancelled = await tx.booking.update({
+              where: { id: booking.id },
+              data: {
+                status: 'CANCELLED',
+                cancellationReason: parsed.data.reason,
+                cancelledBy: user.role,
+                cancelledAt: new Date(),
+              },
+            });
+            await writeAuditLog(tx, {
+              actorId: user.id,
+              actorRole: user.role,
+              action: 'BOOKING_CANCELLED',
+              targetType: 'Booking',
+              targetId: booking.id,
+              ipAddress: request.ip,
+              metadata: { reason: parsed.data.reason, unpaid: true },
+            });
+            return { booking: cancelled, refund: null };
+          }
+
+          const hoursUntilStart =
+            (booking.startTime.getTime() - Date.now()) / (60 * 60 * 1000);
+
+          const refundCalc = calculateCancellationRefund({
+            totalPaidMinor: booking.totalPaidMinor,
+            hoursUntilStart,
+            cancelledBy: isAdmin ? 'ADMIN' : isTeacher ? 'TEACHER' : 'STUDENT',
+            fullRefundHours: policy.fullRefundHours,
+            partialRefundMinHours: policy.partialRefundMinHours,
+            partialRefundFeeBps: policy.partialRefundFeeBps,
+            commissionBps: policy.platformCommissionBps,
+          });
+
+          const teacherWallet = await tx.wallet.upsert({
+            where: { userId: booking.teacher.userId },
+            update: {},
+            create: { userId: booking.teacher.userId, currency: booking.currency },
+          });
+
+          const teacherEscrowInWallet = convertMinorCurrency(
+            booking.teacherNetMinor,
+            booking.currency,
+            teacherWallet.currency,
+          );
+          const teacherCompInWallet = convertMinorCurrency(
+            refundCalc.teacherCompensationMinor,
+            booking.currency,
+            teacherWallet.currency,
+          );
+
+          const decrementPending = Math.min(
+            teacherWallet.pendingEscrowMinor,
+            teacherEscrowInWallet,
+          );
+
+          await tx.wallet.update({
+            where: { id: teacherWallet.id },
+            data: {
+              pendingEscrowMinor: { decrement: decrementPending },
+              availableMinor: { increment: teacherCompInWallet },
+            },
+          });
+
+          if (refundCalc.studentRefundMinor > 0) {
+            const studentWallet = await tx.wallet.upsert({
+              where: { userId: booking.student.userId },
+              update: {},
+              create: {
+                userId: booking.student.userId,
+                currency: booking.currency,
+              },
+            });
+            const studentRefundInWallet = convertMinorCurrency(
+              refundCalc.studentRefundMinor,
+              booking.currency,
+              studentWallet.currency,
+            );
+            if (studentRefundInWallet > 0) {
+              await tx.wallet.update({
+                where: { id: studentWallet.id },
+                data: { availableMinor: { increment: studentRefundInWallet } },
+              });
+              await tx.ledgerEntry.create({
+                data: {
+                  walletId: studentWallet.id,
+                  bookingId: booking.id,
+                  entryType: 'REFUND_CREDIT',
+                  direction: 'CREDIT',
+                  amountMinor: studentRefundInWallet,
+                  currency: studentWallet.currency,
+                  description: `Cancellation refund (${refundCalc.tier}) for ${booking.bookingCode}`,
+                },
+              });
+            }
+          }
+
+          if (teacherCompInWallet > 0) {
+            await tx.ledgerEntry.create({
+              data: {
+                walletId: teacherWallet.id,
+                bookingId: booking.id,
+                entryType: 'ESCROW_RELEASE',
+                direction: 'CREDIT',
+                amountMinor: teacherCompInWallet,
+                currency: teacherWallet.currency,
+                description: `Late cancellation compensation for ${booking.bookingCode}`,
+              },
+            });
+          }
+
           const cancelled = await tx.booking.update({
             where: { id: booking.id },
             data: {
-              status: 'CANCELLED',
+              status: refundCalc.studentRefundMinor > 0 ? 'REFUNDED' : 'CANCELLED',
+              escrowStatus:
+                refundCalc.tier === 'FULL_REFUND'
+                  ? 'REFUNDED_TO_STUDENT'
+                  : refundCalc.tier === 'PARTIAL_REFUND'
+                    ? 'PARTIAL_REFUND'
+                    : 'RELEASED_TO_TEACHER',
               cancellationReason: parsed.data.reason,
               cancelledBy: user.role,
               cancelledAt: new Date(),
             },
           });
-          return { booking: cancelled, refund: null };
-        }
 
-        const hoursUntilStart =
-          (booking.startTime.getTime() - Date.now()) / (60 * 60 * 1000);
-
-        const refundCalc = calculateCancellationRefund({
-          totalPaidMinor: booking.totalPaidMinor,
-          hoursUntilStart,
-          cancelledBy: isAdmin ? 'ADMIN' : isTeacher ? 'TEACHER' : 'STUDENT',
-          fullRefundHours: policy.fullRefundHours,
-          partialRefundMinHours: policy.partialRefundMinHours,
-          partialRefundFeeBps: policy.partialRefundFeeBps,
-          commissionBps: policy.platformCommissionBps,
-        });
-
-        const teacherWallet = await tx.wallet.upsert({
-          where: { userId: booking.teacher.userId },
-          update: {},
-          create: { userId: booking.teacher.userId, currency: booking.currency },
-        });
-
-        const decrementPending = Math.min(
-          teacherWallet.pendingEscrowMinor,
-          booking.teacherNetMinor,
-        );
-
-        await tx.wallet.update({
-          where: { id: teacherWallet.id },
-          data: {
-            pendingEscrowMinor: { decrement: decrementPending },
-            availableMinor: { increment: refundCalc.teacherCompensationMinor },
-          },
-        });
-
-        if (refundCalc.studentRefundMinor > 0) {
-          const studentWallet = await tx.wallet.upsert({
-            where: { userId: booking.student.userId },
-            update: { availableMinor: { increment: refundCalc.studentRefundMinor } },
-            create: {
-              userId: booking.student.userId,
-              currency: booking.currency,
-              availableMinor: refundCalc.studentRefundMinor,
-            },
+          await tx.notification.createMany({
+            data: [
+              {
+                userId: booking.student.userId,
+                title: 'Booking Cancelled',
+                body: `Booking ${booking.bookingCode} cancelled (${refundCalc.tier.replace(/_/g, ' ')}).`,
+                link: '/student',
+              },
+              {
+                userId: booking.teacher.userId,
+                title: 'Booking Cancelled',
+                body: `Booking ${booking.bookingCode} was cancelled by ${user.role.toLowerCase()}.`,
+                link: '/teacher',
+              },
+            ],
           });
-          await tx.ledgerEntry.create({
-            data: {
-              walletId: studentWallet.id,
-              bookingId: booking.id,
-              entryType: 'REFUND_CREDIT',
-              direction: 'CREDIT',
-              amountMinor: refundCalc.studentRefundMinor,
-              currency: booking.currency,
-              description: `Cancellation refund (${refundCalc.tier}) for ${booking.bookingCode}`,
-            },
-          });
-        }
 
-        if (refundCalc.teacherCompensationMinor > 0) {
-          await tx.ledgerEntry.create({
-            data: {
-              walletId: teacherWallet.id,
-              bookingId: booking.id,
-              entryType: 'ESCROW_RELEASE',
-              direction: 'CREDIT',
-              amountMinor: refundCalc.teacherCompensationMinor,
-              currency: booking.currency,
-              description: `Late cancellation compensation for ${booking.bookingCode}`,
-            },
+          await writeAuditLog(tx, {
+            actorId: user.id,
+            actorRole: user.role,
+            action: 'BOOKING_CANCELLED',
+            targetType: 'Booking',
+            targetId: booking.id,
+            ipAddress: request.ip,
+            metadata: { ...refundCalc, reason: parsed.data.reason },
+          });
+
+          return { booking: cancelled, refund: refundCalc };
+        });
+
+        await Promise.all([
+          invalidateTeacherSlotsCache(result.booking.teacherId),
+          invalidateAdminCaches(),
+        ]);
+
+        enqueueNotificationEmail({
+          to: request.authUser!.email,
+          subject: `Booking Cancelled (${result.booking.bookingCode})`,
+          text: `Your booking ${result.booking.bookingCode} has been cancelled.`,
+        });
+
+        return reply.send(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'CANCEL_FAILED';
+        if (msg === 'BOOKING_NOT_FOUND') {
+          return reply.code(404).send({ code: msg, message: 'Booking not found.' });
+        }
+        if (msg === 'FORBIDDEN') {
+          return reply.code(403).send({ code: msg, message: 'Access denied.' });
+        }
+        if (msg === 'CANNOT_CANCEL_CURRENT_STATUS') {
+          return reply.code(400).send({
+            code: msg,
+            message: 'Only pending or confirmed bookings can be cancelled.',
           });
         }
-
-        const cancelled = await tx.booking.update({
-          where: { id: booking.id },
-          data: {
-            status: refundCalc.studentRefundMinor > 0 ? 'REFUNDED' : 'CANCELLED',
-            escrowStatus:
-              refundCalc.tier === 'FULL_REFUND'
-                ? 'REFUNDED_TO_STUDENT'
-                : refundCalc.tier === 'PARTIAL_REFUND'
-                  ? 'PARTIAL_REFUND'
-                  : 'RELEASED_TO_TEACHER',
-            cancellationReason: parsed.data.reason,
-            cancelledBy: user.role,
-            cancelledAt: new Date(),
-          },
-        });
-
-        await writeAuditLog(tx, {
-          actorId: user.id,
-          actorRole: user.role,
-          action: 'BOOKING_CANCELLED',
-          targetType: 'Booking',
-          targetId: booking.id,
-          ipAddress: request.ip,
-          metadata: { ...refundCalc, reason: parsed.data.reason },
-        });
-
-        return { booking: cancelled, refund: refundCalc };
-      });
-
-      return reply.send(result);
+        throw err;
+      }
     },
   );
 
@@ -848,7 +1378,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: { teacher: true },
       });
@@ -860,7 +1390,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(403).send({ code: 'FORBIDDEN', message: 'Access denied.' });
       }
 
-      const note = await prisma.sessionNote.upsert({
+      const note = await prismaWrite.sessionNote.upsert({
         where: { bookingId: booking.id },
         update: {
           summary: parsed.data.summary,
@@ -874,6 +1404,15 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
           homework: parsed.data.homework,
           resourceLinks: parsed.data.resourceLinks ?? [],
         },
+      });
+
+      enqueueAuditLog({
+        actorId: request.authUser!.id,
+        actorRole: request.authUser!.role,
+        action: 'SESSION_NOTE_SAVED',
+        targetType: 'SessionNote',
+        targetId: note.id,
+        ipAddress: request.ip,
       });
 
       return reply.send({ sessionNote: note });
@@ -893,9 +1432,9 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
-        include: { student: true, review: true },
+        include: { student: true, teacher: { select: { userId: true } }, review: true },
       });
 
       if (!booking) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Booking not found.' });
@@ -912,7 +1451,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(409).send({ code: 'ALREADY_REVIEWED', message: 'Already reviewed.' });
       }
 
-      const review = await prisma.$transaction(async (tx) => {
+      const review = await prismaWrite.$transaction(async (tx) => {
         const created = await tx.review.create({
           data: {
             bookingId: booking.id,
@@ -940,6 +1479,18 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         return created;
       });
 
+      await invalidateTeacherCaches(booking.teacherId);
+      if (booking.teacher?.userId) {
+        enqueueNotificationFanout([
+          {
+            userId: booking.teacher.userId,
+            title: 'New Verified Student Review',
+            body: `You received a ${parsed.data.rating}★ review for booking ${booking.bookingCode}.`,
+            link: '/teacher',
+          },
+        ]);
+      }
+
       return reply.code(201).send({ review });
     },
   );
@@ -958,7 +1509,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const user = request.authUser!;
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: { student: true, teacher: true, dispute: true },
       });
@@ -971,11 +1522,17 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
       ) {
         return reply.code(403).send({ code: 'FORBIDDEN', message: 'Access denied.' });
       }
+      if (!['CONFIRMED', 'IN_PROGRESS', 'COMPLETED'].includes(booking.status)) {
+        return reply.code(400).send({
+          code: 'CANNOT_DISPUTE_STATUS',
+          message: 'Disputes can only be opened on paid or completed sessions.',
+        });
+      }
       if (booking.dispute) {
         return reply.code(409).send({ code: 'DISPUTE_EXISTS', message: 'Dispute already opened.' });
       }
 
-      const dispute = await prisma.$transaction(async (tx) => {
+      const dispute = await prismaWrite.$transaction(async (tx) => {
         const d = await tx.dispute.create({
           data: {
             bookingId: booking.id,
@@ -998,6 +1555,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         return d;
       });
 
+      await invalidateAdminCaches();
       return reply.code(201).send({ dispute });
     },
   );
@@ -1008,7 +1566,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const user = request.authUser!;
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: { student: true, teacher: true },
       });
@@ -1021,7 +1579,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(403).send({ code: 'FORBIDDEN', message: 'Access denied.' });
       }
 
-      const messages = await prisma.classroomMessage.findMany({
+      const messages = await prismaRead.classroomMessage.findMany({
         where: { bookingId: id },
         orderBy: { createdAt: 'asc' },
         include: { sender: { select: { id: true, name: true, role: true } } },
@@ -1041,7 +1599,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const user = request.authUser!;
-      const booking = await prisma.booking.findUnique({
+      const booking = await prismaRead.booking.findUnique({
         where: { id },
         include: { student: true, teacher: true },
       });
@@ -1060,7 +1618,7 @@ export async function bookingRoutes(app: FastifyInstance): Promise<void> {
         allowContacts,
       );
 
-      const message = await prisma.classroomMessage.create({
+      const message = await prismaWrite.classroomMessage.create({
         data: {
           bookingId: id,
           senderId: user.id,

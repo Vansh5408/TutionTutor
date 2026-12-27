@@ -1,14 +1,26 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { UserRole } from '@tutorpulse/shared';
-import { prisma } from '../lib/prisma.js';
+import type { AccountStatus, UserRole } from '@tutorpulse/shared';
+import { prismaRead } from '../lib/db.js';
+import { appCache } from '../lib/cache.js';
 import { verifyAccessToken } from '../lib/jwt.js';
 import { timingSafeEqualString } from '../lib/crypto.js';
+import { withDbCircuitBreaker } from '../lib/resilience.js';
 
 export const COOKIE_NAMES = {
   accessToken: 'tp_access_token',
   refreshToken: 'tp_refresh_token',
   csrfToken: 'tp_csrf_token',
 } as const;
+
+export const AUTH_USER_CACHE_TTL_MS = 30_000;
+
+export interface CachedAuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  status: AccountStatus;
+}
 
 export interface AuthenticatedUser {
   id: string;
@@ -22,6 +34,43 @@ declare module 'fastify' {
   interface FastifyRequest {
     authUser?: AuthenticatedUser;
   }
+}
+
+function authCacheKey(userId: string): string {
+  return `auth:user:${userId}`;
+}
+
+export async function getCachedAuthUser(
+  userId: string,
+): Promise<CachedAuthUser | null> {
+  return appCache.getOrSetValue<CachedAuthUser | null>(
+    authCacheKey(userId),
+    async () => {
+      const dbUser = await withDbCircuitBreaker(() =>
+        prismaRead.user.findUnique({
+          where: { id: userId },
+          select: { id: true, email: true, name: true, role: true, status: true },
+        }),
+      );
+      if (!dbUser) return null;
+      return {
+        id: dbUser.id,
+        email: dbUser.email,
+        name: dbUser.name,
+        role: dbUser.role as UserRole,
+        status: dbUser.status as AccountStatus,
+      };
+    },
+    {
+      ttlMs: AUTH_USER_CACHE_TTL_MS,
+      l1TtlMs: AUTH_USER_CACHE_TTL_MS,
+      tags: ['auth', authCacheKey(userId)],
+    },
+  );
+}
+
+export async function invalidateAuthUserCache(userId: string): Promise<void> {
+  await appCache.invalidateKey(authCacheKey(userId));
 }
 
 export function extractBearerToken(request: FastifyRequest): string | null {
@@ -40,20 +89,17 @@ export async function authenticateOptional(request: FastifyRequest): Promise<voi
 
   try {
     const claims = await verifyAccessToken(rawToken);
-    const dbUser = await prisma.user.findUnique({
-      where: { id: claims.sub },
-      select: { id: true, email: true, name: true, role: true, status: true },
-    });
+    const cachedUser = await getCachedAuthUser(claims.sub);
 
-    if (!dbUser || dbUser.status !== 'ACTIVE') {
+    if (!cachedUser || cachedUser.status !== 'ACTIVE') {
       return;
     }
 
     request.authUser = {
-      id: dbUser.id,
-      email: dbUser.email,
-      name: dbUser.name,
-      role: dbUser.role as UserRole,
+      id: cachedUser.id,
+      email: cachedUser.email,
+      name: cachedUser.name,
+      role: cachedUser.role,
       authMode: bearer ? 'bearer' : 'cookie',
     };
   } catch {
@@ -102,11 +148,12 @@ export async function csrfGuard(
   const method = request.method.toUpperCase();
   if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return;
 
-  if (request.url.startsWith('/api/v1/webhooks/')) return;
+  const pathname = request.url.split('?')[0] ?? request.url;
+  if (pathname.startsWith('/api/v1/webhooks/')) return;
   if (
-    request.url === '/api/v1/auth/login' ||
-    request.url === '/api/v1/auth/register' ||
-    request.url === '/api/v1/auth/refresh'
+    pathname === '/api/v1/auth/login' ||
+    pathname === '/api/v1/auth/register' ||
+    pathname === '/api/v1/auth/refresh'
   ) {
     return;
   }

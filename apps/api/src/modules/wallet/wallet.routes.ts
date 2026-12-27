@@ -71,12 +71,34 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
     '/api/v1/notifications',
     { preHandler: requireAuth },
     async (request, reply) => {
-      const notifications = await prisma.notification.findMany({
-        where: { userId: request.authUser!.id },
-        orderBy: { createdAt: 'desc' },
-        take: 30,
+      const userId = request.authUser!.id;
+      const [notifications, unreadCount] = await Promise.all([
+        prisma.notification.findMany({
+          where: { userId },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        }),
+        prisma.notification.count({
+          where: { userId, isRead: false },
+        }),
+      ]);
+      return reply.send({ notifications, unreadCount });
+    },
+  );
+
+  app.patch(
+    '/api/v1/notifications/read-all',
+    { preHandler: requireAuth },
+    async (request, reply) => {
+      const result = await prisma.notification.updateMany({
+        where: { userId: request.authUser!.id, isRead: false },
+        data: { isRead: true },
       });
-      return reply.send({ notifications });
+      return reply.send({
+        ok: true,
+        updatedCount: result.count,
+        unreadCount: 0,
+      });
     },
   );
 
@@ -89,7 +111,10 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
         where: { id, userId: request.authUser!.id },
         data: { isRead: true },
       });
-      return reply.send({ ok: true });
+      const unreadCount = await prisma.notification.count({
+        where: { userId: request.authUser!.id, isRead: false },
+      });
+      return reply.send({ ok: true, unreadCount });
     },
   );
 }

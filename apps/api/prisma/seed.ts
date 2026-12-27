@@ -108,7 +108,7 @@ async function main() {
       availableMinor: 500000, // ₹5,000 test balance
     },
   });
-  await prisma.studentProfile.upsert({
+  const studentProfile = await prisma.studentProfile.upsert({
     where: { userId: studentUser.id },
     update: {},
     create: {
@@ -298,10 +298,91 @@ async function main() {
     }
   }
 
+  // Idempotent starter sample booking, favorite, and welcome notifications for live demo experience
+  const ananyaUser = await prisma.user.findUnique({
+    where: { email: 'ananya.math@tutorpulse.local' },
+    include: { teacherProfile: true },
+  });
+  const mathSubjectId = subjectsBySlug['mathematics'];
+  if (ananyaUser?.teacherProfile && mathSubjectId) {
+    await prisma.favoriteTeacher.upsert({
+      where: {
+        userId_teacherId: {
+          userId: studentUser.id,
+          teacherId: ananyaUser.teacherProfile.id,
+        },
+      },
+      update: {},
+      create: {
+        userId: studentUser.id,
+        teacherId: ananyaUser.teacherProfile.id,
+      },
+    });
+
+    const existingSample = await prisma.booking.findUnique({
+      where: { bookingCode: 'TP-DEMO-1001' },
+    });
+    if (!existingSample) {
+      const completedStart = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      const completedEnd = new Date(completedStart.getTime() + 60 * 60 * 1000);
+      await prisma.booking.create({
+        data: {
+          bookingCode: 'TP-DEMO-1001',
+          studentId: studentProfile.id,
+          teacherId: ananyaUser.teacherProfile.id,
+          subjectId: mathSubjectId,
+          startTime: completedStart,
+          endTime: completedEnd,
+          durationMinutes: 60,
+          mode: 'ONLINE',
+          sessionCount: 1,
+          status: 'COMPLETED',
+          escrowStatus: 'RELEASED_TO_TEACHER',
+          hourlyRateMinor: 85000,
+          baseTuitionMinor: 85000,
+          packDiscountMinor: 0,
+          promoDiscountMinor: 0,
+          totalPaidMinor: 85000,
+          platformCommissionMinor: 12750,
+          teacherNetMinor: 72250,
+          currency: 'INR',
+          classroomRoomId: 'room_demo_1001',
+          completedAt: completedEnd,
+        },
+      });
+    }
+
+    const notifCount = await prisma.notification.count({
+      where: { userId: studentUser.id },
+    });
+    if (notifCount === 0) {
+      await prisma.notification.createMany({
+        data: [
+          {
+            userId: studentUser.id,
+            title: 'Welcome to TutorPulse!',
+            body: 'Your sandbox wallet is preloaded with ₹5,000. Use promo WELCOME15 for 15% off.',
+            link: '/teachers',
+          },
+          {
+            userId: ananyaUser.id,
+            title: 'Teacher Profile Verified',
+            body: 'Your KYC is approved and your Math & Physics calendar is live.',
+            link: '/teacher',
+          },
+        ],
+      });
+    }
+  }
+
   console.info('Seed completed! Demo credentials:');
-  console.info('  Admin:   admin@tutorpulse.local   / Admin@123456');
-  console.info('  Teacher: ananya.math@tutorpulse.local / Teacher@123456');
-  console.info('  Student: student@tutorpulse.local / Student@123456');
+  console.info('  Admin:         admin@tutorpulse.local        / Admin@123456');
+  console.info('  Student:       student@tutorpulse.local      / Student@123456');
+  console.info('  Teacher Math:  ananya.math@tutorpulse.local  / Teacher@123456');
+  console.info('  Teacher Code:  rohan.code@tutorpulse.local   / Teacher@123456');
+  console.info('  Teacher Sci:   meera.science@tutorpulse.local / Teacher@123456');
+  console.info('  Teacher Eng:   kabir.english@tutorpulse.local / Teacher@123456');
+  console.info('  Pending KYC:   pending.teacher@tutorpulse.local / Teacher@123456');
 }
 
 main()

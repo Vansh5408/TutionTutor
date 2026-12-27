@@ -9,8 +9,15 @@ import {
   teacherSearchQuerySchema,
 } from '@tutorpulse/shared';
 import { z } from 'zod';
-import { prisma } from '../../lib/prisma.js';
-import { writeAuditLog } from '../../lib/audit.js';
+import { prismaRead, prismaWrite } from '../../lib/db.js';
+import { enqueueAuditLog, writeAuditLog } from '../../lib/audit.js';
+import {
+  invalidateAdminCaches,
+  invalidateTeacherCaches,
+  invalidateTeacherSlotsCache,
+} from '../../lib/cache.js';
+import { sendPublicCachedJson } from '../../lib/http-cache.js';
+import { withDbCircuitBreaker } from '../../lib/resilience.js';
 import {
   resolveSafeUploadPath,
   saveValidatedKycFile,
@@ -18,13 +25,35 @@ import {
 import { requireAuth, requireRoles } from '../../middleware/auth.js';
 import { getTeacherAvailableSlots } from '../../services/slots.service.js';
 
+class TeacherNotFoundError extends Error {
+  constructor() {
+    super('TEACHER_NOT_FOUND');
+  }
+}
+
 export async function teacherRoutes(app: FastifyInstance): Promise<void> {
-  app.get('/api/v1/subjects', async (_request, reply) => {
-    const subjects = await prisma.subject.findMany({
-      where: { isActive: true },
-      orderBy: [{ category: 'asc' }, { name: 'asc' }],
-    });
-    return reply.send({ subjects });
+  app.get('/api/v1/subjects', async (request, reply) => {
+    return sendPublicCachedJson(
+      request,
+      reply,
+      {
+        key: 'catalog:subjects:active',
+        cacheOptions: {
+          ttlMs: 60_000,
+          l1TtlMs: 30_000,
+          tags: ['subjects', 'catalog'],
+        },
+      },
+      async () => {
+        const subjects = await withDbCircuitBreaker(() =>
+          prismaRead.subject.findMany({
+            where: { isActive: true },
+            orderBy: [{ category: 'asc' }, { name: 'asc' }],
+          }),
+        );
+        return { subjects };
+      },
+    );
   });
 
   app.get('/api/v1/teachers', async (request, reply) => {
@@ -38,117 +67,182 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const q = parsed.data;
-    const where: Prisma.TeacherProfileWhereInput = {
-      kycStatus: 'APPROVED',
-      user: { status: 'ACTIVE' },
-    };
-
-    if (q.mode) {
-      where.teachingMode =
-        q.mode === 'HYBRID' ? 'HYBRID' : { in: [q.mode, 'HYBRID'] };
-    }
-    if (q.city) {
-      where.city = { contains: q.city, mode: 'insensitive' };
-    }
-    if (q.minRateMinor !== undefined || q.maxRateMinor !== undefined) {
-      where.hourlyRateMinor = {
-        ...(q.minRateMinor !== undefined ? { gte: q.minRateMinor } : {}),
-        ...(q.maxRateMinor !== undefined ? { lte: q.maxRateMinor } : {}),
-      };
-    }
-    if (q.minRating !== undefined) {
-      where.averageRating = { gte: q.minRating };
-    }
-    if (q.subjectId) {
-      where.subjects = { some: { subjectId: q.subjectId } };
-    }
-    if (q.q) {
-      where.OR = [
-        { headline: { contains: q.q, mode: 'insensitive' } },
-        { bio: { contains: q.q, mode: 'insensitive' } },
-        { city: { contains: q.q, mode: 'insensitive' } },
-        { user: { name: { contains: q.q, mode: 'insensitive' } } },
-        {
-          subjects: {
-            some: {
-              subject: { name: { contains: q.q, mode: 'insensitive' } },
-            },
-          },
-        },
-      ];
-    }
-
-    const orderBy: Prisma.TeacherProfileOrderByWithRelationInput[] =
-      q.sortBy === 'price_asc'
-        ? [{ hourlyRateMinor: 'asc' }]
-        : q.sortBy === 'price_desc'
-          ? [{ hourlyRateMinor: 'desc' }]
-          : q.sortBy === 'experience'
-            ? [{ yearsExperience: 'desc' }]
-            : [{ isFeatured: 'desc' }, { averageRating: 'desc' }, { totalReviews: 'desc' }];
-
-    const skip = (q.page - 1) * q.limit;
-
-    const [teachers, total] = await Promise.all([
-      prisma.teacherProfile.findMany({
-        where,
-        orderBy,
-        skip,
-        take: q.limit,
-        include: {
-          user: { select: { id: true, name: true, avatarUrl: true } },
-          subjects: { include: { subject: true } },
-          availabilityRules: {
-            where: { isActive: true },
-            orderBy: [{ dayOfWeek: 'asc' }, { startMinute: 'asc' }],
-          },
-        },
-      }),
-      prisma.teacherProfile.count({ where }),
-    ]);
-
-    return reply.send({
-      teachers,
-      pagination: {
-        page: q.page,
-        limit: q.limit,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / q.limit)),
-      },
+    const canonicalKey = JSON.stringify({
+      q: q.q ?? null,
+      subjectId: q.subjectId ?? null,
+      mode: q.mode ?? null,
+      city: q.city ? q.city.toLowerCase() : null,
+      minRateMinor: q.minRateMinor ?? null,
+      maxRateMinor: q.maxRateMinor ?? null,
+      minRating: q.minRating ?? null,
+      verifiedOnly: q.verifiedOnly ?? null,
+      sortBy: q.sortBy ?? 'rating',
+      page: q.page,
+      limit: q.limit,
     });
+
+    return sendPublicCachedJson(
+      request,
+      reply,
+      {
+        key: `catalog:teachers:search:${canonicalKey}`,
+        cacheOptions: {
+          ttlMs: 30_000,
+          l1TtlMs: 15_000,
+          tags: ['teachers', 'catalog'],
+        },
+      },
+      async () => {
+        const where: Prisma.TeacherProfileWhereInput = {
+          kycStatus: 'APPROVED',
+          user: { status: 'ACTIVE' },
+        };
+
+        if (q.mode) {
+          where.teachingMode =
+            q.mode === 'HYBRID' ? 'HYBRID' : { in: [q.mode, 'HYBRID'] };
+        }
+        if (q.city) {
+          where.city = { contains: q.city, mode: 'insensitive' };
+        }
+        if (q.minRateMinor !== undefined || q.maxRateMinor !== undefined) {
+          where.hourlyRateMinor = {
+            ...(q.minRateMinor !== undefined ? { gte: q.minRateMinor } : {}),
+            ...(q.maxRateMinor !== undefined ? { lte: q.maxRateMinor } : {}),
+          };
+        }
+        if (q.minRating !== undefined) {
+          where.averageRating = { gte: q.minRating };
+        }
+        if (q.subjectId) {
+          where.subjects = { some: { subjectId: q.subjectId } };
+        }
+        if (q.q) {
+          where.OR = [
+            { headline: { contains: q.q, mode: 'insensitive' } },
+            { bio: { contains: q.q, mode: 'insensitive' } },
+            { city: { contains: q.q, mode: 'insensitive' } },
+            { user: { name: { contains: q.q, mode: 'insensitive' } } },
+            {
+              subjects: {
+                some: {
+                  subject: { name: { contains: q.q, mode: 'insensitive' } },
+                },
+              },
+            },
+          ];
+        }
+
+        const orderBy: Prisma.TeacherProfileOrderByWithRelationInput[] =
+          q.sortBy === 'price_asc'
+            ? [{ hourlyRateMinor: 'asc' }]
+            : q.sortBy === 'price_desc'
+              ? [{ hourlyRateMinor: 'desc' }]
+              : q.sortBy === 'experience'
+                ? [{ yearsExperience: 'desc' }]
+                : [
+                    { isFeatured: 'desc' },
+                    { averageRating: 'desc' },
+                    { totalReviews: 'desc' },
+                  ];
+
+        const skip = (q.page - 1) * q.limit;
+
+        const [teachers, total] = await withDbCircuitBreaker(() =>
+          Promise.all([
+            prismaRead.teacherProfile.findMany({
+              where,
+              orderBy,
+              skip,
+              take: q.limit,
+              include: {
+                user: { select: { id: true, name: true, avatarUrl: true } },
+                subjects: { include: { subject: true } },
+                availabilityRules: {
+                  where: { isActive: true },
+                  orderBy: [{ dayOfWeek: 'asc' }, { startMinute: 'asc' }],
+                },
+              },
+            }),
+            prismaRead.teacherProfile.count({ where }),
+          ]),
+        );
+
+        return {
+          teachers,
+          pagination: {
+            page: q.page,
+            limit: q.limit,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / q.limit)),
+          },
+        };
+      },
+    );
   });
 
   app.get('/api/v1/teachers/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const teacher = await prisma.teacherProfile.findUnique({
-      where: { id },
-      include: {
-        user: { select: { id: true, name: true, avatarUrl: true, status: true } },
-        subjects: { include: { subject: true } },
-        availabilityRules: {
-          where: { isActive: true },
-          orderBy: [{ dayOfWeek: 'asc' }, { startMinute: 'asc' }],
-        },
-        reviews: {
-          orderBy: { createdAt: 'desc' },
-          take: 15,
-          include: {
-            student: {
-              include: { user: { select: { name: true, avatarUrl: true } } },
-            },
+    try {
+      return await sendPublicCachedJson(
+        request,
+        reply,
+        {
+          key: `catalog:teacher:${id}`,
+          cacheOptions: {
+            ttlMs: 30_000,
+            l1TtlMs: 15_000,
+            tags: ['teachers', `teacher:${id}`, 'catalog'],
           },
         },
-      },
-    });
+        async () => {
+          const teacher = await withDbCircuitBreaker(() =>
+            prismaRead.teacherProfile.findUnique({
+              where: { id },
+              include: {
+                user: {
+                  select: { id: true, name: true, avatarUrl: true, status: true },
+                },
+                subjects: { include: { subject: true } },
+                availabilityRules: {
+                  where: { isActive: true },
+                  orderBy: [{ dayOfWeek: 'asc' }, { startMinute: 'asc' }],
+                },
+                reviews: {
+                  orderBy: { createdAt: 'desc' },
+                  take: 15,
+                  include: {
+                    student: {
+                      include: {
+                        user: { select: { name: true, avatarUrl: true } },
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+          );
 
-    if (!teacher || teacher.user.status !== 'ACTIVE' || teacher.kycStatus !== 'APPROVED') {
-      return reply.code(404).send({
-        code: 'TEACHER_NOT_FOUND',
-        message: 'Verified teacher profile not found.',
-      });
+          if (
+            !teacher ||
+            teacher.user.status !== 'ACTIVE' ||
+            teacher.kycStatus !== 'APPROVED'
+          ) {
+            throw new TeacherNotFoundError();
+          }
+
+          return { teacher };
+        },
+      );
+    } catch (err) {
+      if (err instanceof TeacherNotFoundError) {
+        return reply.code(404).send({
+          code: 'TEACHER_NOT_FOUND',
+          message: 'Verified teacher profile not found.',
+        });
+      }
+      throw err;
     }
-
-    return reply.send({ teacher });
   });
 
   app.get('/api/v1/teachers/:id/slots', async (request, reply) => {
@@ -166,19 +260,67 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const slots = await getTeacherAvailableSlots(
-      id,
-      parsed.data.date,
-      parsed.data.duration,
-    );
-    return reply.send({ slots });
+    try {
+      return await sendPublicCachedJson(
+        request,
+        reply,
+        {
+          key: `slots:${id}:${parsed.data.date}:${parsed.data.duration}`,
+          cacheOptions: {
+            ttlMs: 15_000,
+            l1TtlMs: 10_000,
+            tags: ['slots', `slots:${id}`, `teacher:${id}`],
+          },
+        },
+        async () => {
+          const teacher = await withDbCircuitBreaker(() =>
+            prismaRead.teacherProfile.findUnique({
+              where: { id },
+              select: {
+                id: true,
+                kycStatus: true,
+                user: { select: { status: true } },
+              },
+            }),
+          );
+          if (
+            !teacher ||
+            teacher.kycStatus !== 'APPROVED' ||
+            teacher.user.status !== 'ACTIVE'
+          ) {
+            throw new TeacherNotFoundError();
+          }
+
+          const slots = await getTeacherAvailableSlots(
+            id,
+            parsed.data.date,
+            parsed.data.duration,
+          );
+          return { slots };
+        },
+      );
+    } catch (err) {
+      if (err instanceof TeacherNotFoundError) {
+        return reply.code(404).send({
+          code: 'TEACHER_NOT_FOUND',
+          message: 'Verified teacher profile not found.',
+        });
+      }
+      if (err instanceof Error && err.message === 'Invalid date format') {
+        return reply.code(400).send({
+          code: 'INVALID_DATE',
+          message: 'Invalid calendar date provided.',
+        });
+      }
+      throw err;
+    }
   });
 
   app.get(
     '/api/v1/teacher/profile',
     { preHandler: requireRoles('TEACHER') },
     async (request, reply) => {
-      const profile = await prisma.teacherProfile.findUnique({
+      const profile = await prismaRead.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
         include: {
           subjects: { include: { subject: true } },
@@ -205,14 +347,25 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const data = parsed.data;
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
       });
       if (!teacher) {
         return reply.code(404).send({ code: 'NOT_FOUND', message: 'Teacher profile missing.' });
       }
 
-      const updated = await prisma.$transaction(async (tx) => {
+      const uniqueSubjectIds = [...new Set(data.subjects.map((s) => s.subjectId))];
+      const validSubjectsCount = await prismaWrite.subject.count({
+        where: { id: { in: uniqueSubjectIds }, isActive: true },
+      });
+      if (validSubjectsCount !== uniqueSubjectIds.length) {
+        return reply.code(400).send({
+          code: 'INVALID_SUBJECT',
+          message: 'One or more selected subjects are invalid or inactive.',
+        });
+      }
+
+      const updated = await prismaWrite.$transaction(async (tx) => {
         await tx.teacherSubject.deleteMany({
           where: { teacherId: teacher.id },
         });
@@ -245,6 +398,16 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
       });
 
+      await invalidateTeacherCaches(teacher.id);
+      enqueueAuditLog({
+        actorId: request.authUser!.id,
+        actorRole: 'TEACHER',
+        action: 'TEACHER_PROFILE_UPDATED',
+        targetType: 'TeacherProfile',
+        targetId: teacher.id,
+        ipAddress: request.ip,
+      });
+
       return reply.send({ profile: updated });
     },
   );
@@ -253,7 +416,7 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
     '/api/v1/teacher/submit-kyc',
     { preHandler: requireRoles('TEACHER') },
     async (request, reply) => {
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
         include: { documents: true, subjects: true },
       });
@@ -273,10 +436,16 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const updated = await prisma.teacherProfile.update({
+      const updated = await prismaWrite.teacherProfile.update({
         where: { id: teacher.id },
         data: { kycStatus: 'PENDING_REVIEW', kycNotes: null },
       });
+
+      await Promise.all([
+        invalidateTeacherCaches(teacher.id),
+        invalidateAdminCaches(),
+      ]);
+
       return reply.send({ profile: updated });
     },
   );
@@ -297,12 +466,12 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
       });
       if (!teacher) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Teacher not found.' });
 
-      const rules = await prisma.$transaction(async (tx) => {
+      const rules = await prismaWrite.$transaction(async (tx) => {
         await tx.availabilityRule.deleteMany({ where: { teacherId: teacher.id } });
         if (parsed.data.rules.length > 0) {
           await tx.availabilityRule.createMany({
@@ -321,6 +490,7 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
       });
 
+      await invalidateTeacherCaches(teacher.id);
       return reply.send({ rules });
     },
   );
@@ -337,17 +507,18 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
       });
       if (!teacher) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Teacher not found.' });
 
-      const exception = await prisma.availabilityException.create({
+      const exception = await prismaWrite.availabilityException.create({
         data: {
           teacherId: teacher.id,
           ...parsed.data,
         },
       });
+      await invalidateTeacherSlotsCache(teacher.id);
       return reply.code(201).send({ exception });
     },
   );
@@ -357,14 +528,15 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: requireRoles('TEACHER') },
     async (request, reply) => {
       const { exceptionId } = request.params as { exceptionId: string };
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
       });
       if (!teacher) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Teacher not found.' });
 
-      await prisma.availabilityException.deleteMany({
+      await prismaWrite.availabilityException.deleteMany({
         where: { id: exceptionId, teacherId: teacher.id },
       });
+      await invalidateTeacherSlotsCache(teacher.id);
       return reply.send({ ok: true });
     },
   );
@@ -373,7 +545,7 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
     '/api/v1/teacher/documents',
     { preHandler: requireRoles('TEACHER') },
     async (request, reply) => {
-      const teacher = await prisma.teacherProfile.findUnique({
+      const teacher = await prismaWrite.teacherProfile.findUnique({
         where: { userId: request.authUser!.id },
       });
       if (!teacher) return reply.code(404).send({ code: 'NOT_FOUND', message: 'Teacher not found.' });
@@ -387,19 +559,26 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const docTypeField = file.fields?.docType;
-      const docType =
+      const rawDocType =
         docTypeField && 'value' in docTypeField
-          ? String(docTypeField.value).slice(0, 40)
+          ? String(docTypeField.value).trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 40)
           : 'GOVERNMENT_ID';
+      const docType = rawDocType || 'GOVERNMENT_ID';
 
-      const buffer = await file.toBuffer();
       try {
+        const buffer = await file.toBuffer();
+        if (file.file.truncated) {
+          return reply.code(413).send({
+            code: 'FILE_TOO_LARGE',
+            message: 'Uploaded file exceeds the 5 MB limit.',
+          });
+        }
         const saved = await saveValidatedKycFile(buffer);
-        const doc = await prisma.teacherDocument.create({
+        const doc = await prismaWrite.teacherDocument.create({
           data: {
             teacherId: teacher.id,
             docType,
-            originalFilename: file.filename.slice(0, 140),
+            originalFilename: (file.filename || 'document').slice(0, 140),
             storageKey: saved.storageKey,
             mimeType: saved.mimeType,
             sizeBytes: saved.sizeBytes,
@@ -407,8 +586,15 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
         });
         return reply.code(201).send({ document: doc });
       } catch (err) {
-        return reply.code(400).send({
-          code: 'INVALID_UPLOAD',
+        const statusCode =
+          typeof err === 'object' &&
+          err !== null &&
+          'statusCode' in err &&
+          typeof (err as { statusCode?: unknown }).statusCode === 'number'
+            ? (err as { statusCode: number }).statusCode
+            : 400;
+        return reply.code(statusCode).send({
+          code: statusCode === 413 ? 'FILE_TOO_LARGE' : 'INVALID_UPLOAD',
           message: err instanceof Error ? err.message : 'File upload failed.',
         });
       }
@@ -417,10 +603,10 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
 
   app.get(
     '/api/v1/teacher/documents/:docId/download',
-    { preHandler: requireAuth },
+    { preHandler: requireAuth, compress: false },
     async (request, reply) => {
       const { docId } = request.params as { docId: string };
-      const doc = await prisma.teacherDocument.findUnique({
+      const doc = await prismaRead.teacherDocument.findUnique({
         where: { id: docId },
         include: { teacher: true },
       });
@@ -455,14 +641,14 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => {
       const userId = request.authUser!.id;
       const [teacher, wallet, payouts] = await Promise.all([
-        prisma.teacherProfile.findUnique({ where: { userId } }),
-        prisma.wallet.findUnique({
+        prismaRead.teacherProfile.findUnique({ where: { userId } }),
+        prismaRead.wallet.findUnique({
           where: { userId },
           include: {
             ledgerEntries: { orderBy: { createdAt: 'desc' }, take: 40 },
           },
         }),
-        prisma.payoutRequest.findMany({
+        prismaRead.payoutRequest.findMany({
           where: { teacher: { userId } },
           orderBy: { createdAt: 'desc' },
           take: 30,
@@ -490,7 +676,7 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
       const { amountMinor, destinationType, destinationAccount } = parsed.data;
 
       try {
-        const payout = await prisma.$transaction(async (tx) => {
+        const payout = await prismaWrite.$transaction(async (tx) => {
           const teacher = await tx.teacherProfile.findUnique({
             where: { userId },
           });
@@ -499,14 +685,20 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
           const wallet = await tx.wallet.findUnique({
             where: { userId },
           });
-          if (!wallet || wallet.availableMinor < amountMinor) {
+          if (!wallet) {
             throw new Error('INSUFFICIENT_BALANCE');
           }
 
-          await tx.wallet.update({
-            where: { id: wallet.id },
+          const debited = await tx.wallet.updateMany({
+            where: {
+              id: wallet.id,
+              availableMinor: { gte: amountMinor },
+            },
             data: { availableMinor: { decrement: amountMinor } },
           });
+          if (debited.count === 0) {
+            throw new Error('INSUFFICIENT_BALANCE');
+          }
 
           const createdPayout = await tx.payoutRequest.create({
             data: {
@@ -544,6 +736,7 @@ export async function teacherRoutes(app: FastifyInstance): Promise<void> {
           return createdPayout;
         });
 
+        await invalidateAdminCaches();
         return reply.code(201).send({ payout });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Payout failed';

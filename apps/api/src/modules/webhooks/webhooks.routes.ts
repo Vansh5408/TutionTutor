@@ -1,14 +1,35 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   finalizeConfirmedBookingEscrow,
   verifyRazorpayWebhookSignature,
   verifyStripeWebhookSignature,
 } from '../../services/payment.service.js';
 
+type RawBodyRequest = FastifyRequest & { rawBody?: string };
+
 export async function webhookRoutes(app: FastifyInstance): Promise<void> {
+  // Capture exact wire JSON bytes within this plugin scope for strict HMAC signature verification
+  app.addContentTypeParser(
+    'application/json',
+    { parseAs: 'buffer' },
+    (request, payload, done) => {
+      const raw = payload.toString('utf8');
+      (request as RawBodyRequest).rawBody = raw;
+      if (!raw) {
+        return done(null, {});
+      }
+      try {
+        return done(null, JSON.parse(raw));
+      } catch (err) {
+        return done(err as Error);
+      }
+    },
+  );
+
   app.post('/api/v1/webhooks/razorpay', async (request, reply) => {
     const signature = String(request.headers['x-razorpay-signature'] ?? '');
-    const rawBody = JSON.stringify(request.body ?? {});
+    const rawBody =
+      (request as RawBodyRequest).rawBody ?? JSON.stringify(request.body ?? {});
 
     if (!verifyRazorpayWebhookSignature(rawBody, signature)) {
       return reply.code(401).send({
@@ -45,7 +66,8 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/v1/webhooks/stripe', async (request, reply) => {
     const signature = String(request.headers['stripe-signature'] ?? '');
-    const rawBody = JSON.stringify(request.body ?? {});
+    const rawBody =
+      (request as RawBodyRequest).rawBody ?? JSON.stringify(request.body ?? {});
 
     if (!verifyStripeWebhookSignature(rawBody, signature)) {
       return reply.code(401).send({

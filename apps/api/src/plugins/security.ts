@@ -5,6 +5,7 @@ import helmet from '@fastify/helmet';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import { allowedCorsOrigins, env } from '../config/env.js';
+import { getRedisClient } from '../lib/redis.js';
 import { csrfGuard } from '../middleware/auth.js';
 import { MAX_KYC_FILE_BYTES } from '../lib/upload.js';
 
@@ -30,7 +31,7 @@ export async function registerSecurityPlugins(app: FastifyInstance): Promise<voi
       if (allowedCorsOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error('Origin not allowed by CORS'), false);
+      return callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -49,10 +50,18 @@ export async function registerSecurityPlugins(app: FastifyInstance): Promise<voi
     },
   });
 
+  const redis = getRedisClient();
+
   await app.register(rateLimit, {
     global: true,
-    max: 180,
+    max: env.RATE_LIMIT_MAX,
     timeWindow: '1 minute',
+    skipOnError: true,
+    ...(redis ? { redis, nameSpace: 'tp:rl:' } : {}),
+    allowList: (request) => {
+      const path = request.url.split('?')[0];
+      return path === '/health' || path === '/api/v1/health';
+    },
     errorResponseBuilder: (_req, context) => ({
       code: 'RATE_LIMIT_EXCEEDED',
       message: `Too many requests. Retry after ${Math.ceil(context.ttl / 1000)} seconds.`,

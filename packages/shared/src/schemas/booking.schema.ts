@@ -6,6 +6,47 @@ import {
   PAYMENT_PROVIDERS,
 } from '../constants/domain.js';
 
+const safeHttpUrlSchema = z
+  .string()
+  .trim()
+  .url('Must be a valid URL')
+  .refine((value) => {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Resource links must use http:// or https://');
+
+export const bookingQuoteSchema = z
+  .object({
+    teacherId: z.string().min(1),
+    subjectId: z.string().min(1).optional(),
+    startTime: z.string().datetime({ offset: true }).optional(),
+    durationMinutes: z.number().int().refine(
+      (val) => (ALLOWED_DURATIONS_MINUTES as readonly number[]).includes(val),
+      'Duration must be 30, 60, 90, 120, or 180 minutes',
+    ),
+    mode: z.enum(BOOKING_MODES).optional(),
+    sessionCount: z.number().int().refine(
+      (val) => [1, 5, 10].includes(val),
+      'Session pack must be 1, 5, or 10 hours/sessions',
+    ).default(1),
+    promoCode: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .max(32)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
+    currency: z.enum(CURRENCY_CODES).default('INR'),
+    addressLine: z.string().trim().max(240).optional(),
+    city: z.string().trim().max(80).optional(),
+    studentNotes: z.string().trim().max(600).optional(),
+  })
+  .strict();
+
 export const createBookingSchema = z
   .object({
     teacherId: z.string().min(1),
@@ -20,7 +61,13 @@ export const createBookingSchema = z
       (val) => [1, 5, 10].includes(val),
       'Session pack must be 1, 5, or 10 hours/sessions',
     ).default(1),
-    promoCode: z.string().trim().toUpperCase().max(32).optional(),
+    promoCode: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .max(32)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
     currency: z.enum(CURRENCY_CODES).default('INR'),
     addressLine: z.string().trim().max(240).optional(),
     city: z.string().trim().max(80).optional(),
@@ -34,6 +81,40 @@ export const createBookingSchema = z
       path: ['addressLine'],
     },
   );
+
+export const rescheduleBookingSchema = z
+  .object({
+    startTime: z.string().datetime({ offset: true }),
+    reason: z
+      .string()
+      .trim()
+      .min(3, 'Reason must be at least 3 characters')
+      .max(300)
+      .optional(),
+  })
+  .strict();
+
+export const validatePromoSchema = z
+  .object({
+    code: z.string().trim().toUpperCase().min(2).max(32),
+    orderAmountMinor: z.number().int().min(0).optional(),
+    teacherId: z.string().min(1).optional(),
+    durationMinutes: z
+      .number()
+      .int()
+      .refine(
+        (val) => (ALLOWED_DURATIONS_MINUTES as readonly number[]).includes(val),
+        'Duration must be 30, 60, 90, 120, or 180 minutes',
+      )
+      .optional(),
+    sessionCount: z
+      .number()
+      .int()
+      .refine((val) => [1, 5, 10].includes(val), 'Session pack must be 1, 5, or 10 hours/sessions')
+      .optional(),
+    currency: z.enum(CURRENCY_CODES).optional(),
+  })
+  .strict();
 
 export const checkoutBookingSchema = z
   .object({
@@ -61,7 +142,7 @@ export const sessionNoteSchema = z
   .object({
     summary: z.string().trim().min(5).max(2000),
     homework: z.string().trim().max(2000).optional(),
-    resourceLinks: z.array(z.string().url()).max(5).optional(),
+    resourceLinks: z.array(safeHttpUrlSchema).max(5).optional(),
   })
   .strict();
 
@@ -84,5 +165,8 @@ export const chatMessageSchema = z
   })
   .strict();
 
+export type BookingQuoteInput = z.infer<typeof bookingQuoteSchema>;
 export type CreateBookingInput = z.infer<typeof createBookingSchema>;
+export type RescheduleBookingInput = z.infer<typeof rescheduleBookingSchema>;
+export type ValidatePromoInput = z.infer<typeof validatePromoSchema>;
 export type CheckoutBookingInput = z.infer<typeof checkoutBookingSchema>;

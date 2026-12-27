@@ -1,4 +1,5 @@
 export * from './constants/domain.js';
+export * from './constants/health.js';
 export * from './pricing/calculator.js';
 export * from './schemas/auth.schema.js';
 export * from './schemas/teacher.schema.js';

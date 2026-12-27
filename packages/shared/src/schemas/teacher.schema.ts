@@ -24,7 +24,17 @@ export const availabilityExceptionSchema = z
     endMinute: z.number().int().min(30).max(1440).optional(),
     reason: z.string().trim().max(160).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (v) =>
+      (v.startMinute === undefined && v.endMinute === undefined) ||
+      (v.startMinute !== undefined &&
+        v.endMinute !== undefined &&
+        v.endMinute - v.startMinute >= 30),
+    {
+      message: 'When specifying custom hours, endMinute must exceed startMinute by at least 30 minutes',
+    },
+  );
 
 export const teacherProfileUpdateSchema = z
   .object({
@@ -62,7 +72,11 @@ export const teacherSearchQuerySchema = z.object({
   minRateMinor: z.coerce.number().int().min(0).optional(),
   maxRateMinor: z.coerce.number().int().min(0).optional(),
   minRating: z.coerce.number().min(0).max(5).optional(),
-  verifiedOnly: z.coerce.boolean().optional(),
+  verifiedOnly: z.preprocess((v) => {
+    if (v === 'false' || v === '0') return false;
+    if (v === 'true' || v === '1') return true;
+    return v;
+  }, z.boolean().optional()),
   sortBy: z.enum(['rating', 'price_asc', 'price_desc', 'experience']).optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(12),

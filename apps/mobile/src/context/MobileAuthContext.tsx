@@ -6,20 +6,42 @@ import React, {
   useMemo,
   useState,
 } from 'react';
-import type { CurrencyCode, UserRole } from '@tutorpulse/shared';
+import type {
+  AccountStatus,
+  CurrencyCode,
+  KycStatus,
+  UserRole,
+} from '@tutorpulse/shared';
 import {
   clearMobileTokens,
   getStoredRefreshToken,
+  hasStoredTokens,
   mobileApi,
   storeMobileTokens,
+  subscribeUnauthorized,
 } from '../lib/mobile-api';
 
 export interface MobileUser {
   id: string;
   name: string;
   email: string;
+  phone?: string | null;
   role: UserRole;
+  status?: AccountStatus;
   preferredCurrency: CurrencyCode;
+  totpEnabled?: boolean;
+  studentProfile?: {
+    id: string;
+    city?: string | null;
+    gradeLevel?: string | null;
+    addressLine?: string | null;
+  } | null;
+  teacherProfile?: {
+    id: string;
+    kycStatus: KycStatus;
+    city?: string;
+    hourlyRateMinor?: number;
+  } | null;
 }
 
 interface MobileAuthContextValue {
@@ -29,6 +51,8 @@ interface MobileAuthContextValue {
   setCurrency: (c: CurrencyCode) => void;
   login: (email: string, password: string, totpCode?: string) => Promise<MobileUser>;
   logout: () => Promise<void>;
+  logoutAll: () => Promise<void>;
+  clearSessionLocally: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
 
@@ -41,8 +65,16 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
 
   const refreshUser = useCallback(async () => {
     try {
-      const data = await mobileApi.get<{ user: MobileUser }>('/api/v1/auth/me');
+      const { hasAccess, hasRefresh } = await hasStoredTokens();
+      if (!hasAccess && !hasRefresh) {
+        setUser(null);
+        return;
+      }
+      const data = await mobileApi.get<{ user: MobileUser | null }>('/api/v1/auth/me');
       setUser(data.user);
+      if (data.user?.preferredCurrency) {
+        setCurrency(data.user.preferredCurrency);
+      }
     } catch {
       setUser(null);
     } finally {
@@ -53,6 +85,13 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   useEffect(() => {
     void refreshUser();
   }, [refreshUser]);
+
+  useEffect(() => {
+    return subscribeUnauthorized(() => {
+      setUser(null);
+      setLoading(false);
+    });
+  }, []);
 
   const login = useCallback(
     async (email: string, password: string, totpCode?: string) => {
@@ -68,6 +107,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
       });
       await storeMobileTokens(res.accessToken, res.refreshToken);
       setUser(res.user);
+      setCurrency(res.user.preferredCurrency ?? 'INR');
       return res.user;
     },
     [],
@@ -76,8 +116,19 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   const logout = useCallback(async () => {
     const refreshToken = await getStoredRefreshToken();
     await mobileApi
-      .post('/api/v1/auth/logout', { refreshToken })
+      .post('/api/v1/auth/logout', refreshToken ? { refreshToken } : {})
       .catch(() => undefined);
+    await clearMobileTokens();
+    setUser(null);
+  }, []);
+
+  const logoutAll = useCallback(async () => {
+    await mobileApi.post('/api/v1/auth/logout-all', {}).catch(() => undefined);
+    await clearMobileTokens();
+    setUser(null);
+  }, []);
+
+  const clearSessionLocally = useCallback(async () => {
     await clearMobileTokens();
     setUser(null);
   }, []);
@@ -90,9 +141,11 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
       setCurrency,
       login,
       logout,
+      logoutAll,
+      clearSessionLocally,
       refreshUser,
     }),
-    [user, loading, currency, login, logout, refreshUser],
+    [user, loading, currency, login, logout, logoutAll, clearSessionLocally, refreshUser],
   );
 
   return (

@@ -26,38 +26,61 @@ export interface QuoteBreakdown {
 }
 
 export function calculateBookingQuote(input: QuoteInput): QuoteBreakdown {
-  const sessionCount = Math.max(1, Math.floor(input.sessionCount ?? 1));
-  const commissionBps = input.commissionBps ?? DEFAULT_POLICY.platformCommissionBps;
-
-  if (input.hourlyRateMinor < 0 || input.durationMinutes <= 0) {
+  if (
+    !Number.isFinite(input.hourlyRateMinor) ||
+    !Number.isFinite(input.durationMinutes) ||
+    input.hourlyRateMinor < 0 ||
+    input.durationMinutes <= 0
+  ) {
     throw new Error('Hourly rate and duration must be positive.');
   }
+
+  const rawSessions = input.sessionCount ?? 1;
+  if (!Number.isFinite(rawSessions) || rawSessions < 1) {
+    throw new Error('Session count must be at least 1.');
+  }
+  const sessionCount = Math.floor(rawSessions);
+
+  const rawCommission = input.commissionBps ?? DEFAULT_POLICY.platformCommissionBps;
+  const commissionBps = Number.isFinite(rawCommission)
+    ? Math.min(5000, Math.max(0, Math.round(rawCommission)))
+    : DEFAULT_POLICY.platformCommissionBps;
 
   const baseTuitionMinor = Math.round(
     (input.hourlyRateMinor * input.durationMinutes * sessionCount) / 60,
   );
 
-  const packBps = Math.min(5000, Math.max(0, input.packDiscountBps ?? 0));
+  const rawPackBps = input.packDiscountBps ?? 0;
+  const packBps = Number.isFinite(rawPackBps)
+    ? Math.min(5000, Math.max(0, Math.round(rawPackBps)))
+    : 0;
   const packDiscountMinor = Math.round((baseTuitionMinor * packBps) / 10000);
   const afterPackMinor = Math.max(0, baseTuitionMinor - packDiscountMinor);
 
   let promoDiscountMinor = 0;
-  if (input.promoType && input.promoValue && input.promoValue > 0) {
+  if (
+    input.promoType &&
+    input.promoValue !== undefined &&
+    Number.isFinite(input.promoValue) &&
+    input.promoValue > 0
+  ) {
     if (input.promoType === 'PERCENT') {
-      const pctBps = Math.min(9000, Math.round(input.promoValue * 100));
+      const pctBps = Math.min(9000, Math.max(0, Math.round(input.promoValue * 100)));
       promoDiscountMinor = Math.round((afterPackMinor * pctBps) / 10000);
     } else {
       promoDiscountMinor = Math.min(afterPackMinor, Math.round(input.promoValue));
     }
     if (
       input.promoMaxDiscountMinor !== undefined &&
+      Number.isFinite(input.promoMaxDiscountMinor) &&
       input.promoMaxDiscountMinor > 0
     ) {
       promoDiscountMinor = Math.min(
         promoDiscountMinor,
-        input.promoMaxDiscountMinor,
+        Math.round(input.promoMaxDiscountMinor),
       );
     }
+    promoDiscountMinor = Math.min(afterPackMinor, Math.max(0, promoDiscountMinor));
   }
 
   const studentTotalMinor = Math.max(0, afterPackMinor - promoDiscountMinor);
@@ -103,34 +126,44 @@ export interface RefundCalculationResult {
 export function calculateCancellationRefund(
   input: RefundCalculationInput,
 ): RefundCalculationResult {
+  const totalPaidMinor = Number.isFinite(input.totalPaidMinor)
+    ? Math.max(0, Math.round(input.totalPaidMinor))
+    : 0;
+  const hoursUntilStart = Number.isFinite(input.hoursUntilStart)
+    ? input.hoursUntilStart
+    : -1;
   const fullRefundHours =
     input.fullRefundHours ?? DEFAULT_POLICY.fullRefundHours;
   const partialRefundMinHours =
     input.partialRefundMinHours ?? DEFAULT_POLICY.partialRefundMinHours;
-  const partialRefundFeeBps =
-    input.partialRefundFeeBps ?? DEFAULT_POLICY.partialRefundFeeBps;
-  const commissionBps =
-    input.commissionBps ?? DEFAULT_POLICY.platformCommissionBps;
+  const partialRefundFeeBps = Math.min(
+    10000,
+    Math.max(0, input.partialRefundFeeBps ?? DEFAULT_POLICY.partialRefundFeeBps),
+  );
+  const commissionBps = Math.min(
+    5000,
+    Math.max(0, input.commissionBps ?? DEFAULT_POLICY.platformCommissionBps),
+  );
 
   if (
     input.cancelledBy === 'TEACHER' ||
     input.cancelledBy === 'ADMIN' ||
-    input.hoursUntilStart >= fullRefundHours
+    hoursUntilStart >= fullRefundHours
   ) {
     return {
       tier: 'FULL_REFUND',
-      studentRefundMinor: input.totalPaidMinor,
+      studentRefundMinor: totalPaidMinor,
       retainedMinor: 0,
       teacherCompensationMinor: 0,
       platformFeeMinor: 0,
     };
   }
 
-  if (input.hoursUntilStart >= partialRefundMinHours) {
+  if (hoursUntilStart >= partialRefundMinHours) {
     const retainedMinor = Math.round(
-      (input.totalPaidMinor * partialRefundFeeBps) / 10000,
+      (totalPaidMinor * partialRefundFeeBps) / 10000,
     );
-    const studentRefundMinor = Math.max(0, input.totalPaidMinor - retainedMinor);
+    const studentRefundMinor = Math.max(0, totalPaidMinor - retainedMinor);
     const platformFeeMinor = Math.round((retainedMinor * commissionBps) / 10000);
     const teacherCompensationMinor = Math.max(0, retainedMinor - platformFeeMinor);
 
@@ -144,17 +177,17 @@ export function calculateCancellationRefund(
   }
 
   const platformFeeMinor = Math.round(
-    (input.totalPaidMinor * commissionBps) / 10000,
+    (totalPaidMinor * commissionBps) / 10000,
   );
   const teacherCompensationMinor = Math.max(
     0,
-    input.totalPaidMinor - platformFeeMinor,
+    totalPaidMinor - platformFeeMinor,
   );
 
   return {
     tier: 'NO_REFUND',
     studentRefundMinor: 0,
-    retainedMinor: input.totalPaidMinor,
+    retainedMinor: totalPaidMinor,
     teacherCompensationMinor,
     platformFeeMinor,
   };
@@ -165,7 +198,10 @@ export function convertMinorCurrency(
   from: CurrencyCode,
   to: CurrencyCode,
 ): number {
-  if (from === to) return amountMinor;
+  if (!Number.isFinite(amountMinor) || amountMinor < 0) {
+    throw new Error('Amount must be a non-negative finite number.');
+  }
+  if (from === to) return Math.round(amountMinor);
   if (from === 'INR' && to === 'USD') {
     return Math.round(amountMinor * DEFAULT_POLICY.usdPerInrRate);
   }

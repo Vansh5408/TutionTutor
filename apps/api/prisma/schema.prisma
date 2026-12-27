@@ -132,6 +132,7 @@ model User {
   disputesOpened        Dispute[]      @relation("DisputeOpener")
   disputesResolved      Dispute[]      @relation("DisputeResolver")
   payoutsReviewed       PayoutRequest[] @relation("PayoutReviewer")
+  favoriteTeachers      FavoriteTeacher[]
 
   @@index([role, status])
 }
@@ -152,6 +153,7 @@ model RefreshToken {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, tokenFamilyId])
+  @@index([userId, expiresAt, createdAt])
   @@index([expiresAt])
 }
 
@@ -206,8 +208,12 @@ model TeacherProfile {
   reviews                Review[]
   sessionNotes           SessionNote[]
   payoutRequests         PayoutRequest[]
+  favoritedBy            FavoriteTeacher[]
 
   @@index([kycStatus, teachingMode, city])
+  @@index([kycStatus, isFeatured, averageRating, totalReviews])
+  @@index([kycStatus, teachingMode, hourlyRateMinor])
+  @@index([kycStatus, updatedAt])
   @@index([hourlyRateMinor, averageRating])
 }
 
@@ -236,6 +242,8 @@ model Subject {
 
   teachers TeacherSubject[]
   bookings Booking[]
+
+  @@index([isActive, category, name])
 }
 
 model TeacherSubject {
@@ -248,6 +256,7 @@ model TeacherSubject {
   subject Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
 
   @@unique([teacherId, subjectId])
+  @@index([subjectId, teacherId])
 }
 
 model AvailabilityRule {
@@ -323,7 +332,12 @@ model Booking {
   ledgerEntries      LedgerEntry[]
 
   @@index([teacherId, startTime, endTime, status])
+  @@index([teacherId, status, startTime])
   @@index([studentId, status, startTime])
+  @@index([studentId, startTime])
+  @@index([createdAt, status, escrowStatus])
+  @@index([escrowStatus, createdAt])
+  @@index([subjectId, createdAt])
 }
 
 model BookingOtp {
@@ -532,6 +546,7 @@ model Notification {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead, createdAt])
+  @@index([userId, createdAt])
 }
 
 model AuditLog {
@@ -550,4 +565,19 @@ model AuditLog {
 
   @@index([action, createdAt])
   @@index([targetType, targetId])
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+}
+
+model FavoriteTeacher {
+  id        String   @id @default(cuid())
+  userId    String
+  teacherId String
+  createdAt DateTime @default(now())
+
+  user    User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, teacherId])
+  @@index([userId, createdAt])
 }
