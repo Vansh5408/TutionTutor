@@ -1,0 +1,21 @@
+{
+  "name": "tutorpulse-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@11.14.0",
+  "scripts": {
+    "dev:api": "pnpm --filter @tutorpulse/api dev",
+    "dev:web": "pnpm --filter @tutorpulse/web dev",
+    "dev:mobile": "pnpm --filter @tutorpulse/mobile start",
+    "build": "pnpm --filter @tutorpulse/shared build && pnpm --filter @tutorpulse/api build && pnpm --filter @tutorpulse/web build",
+    "test": "pnpm --filter @tutorpulse/shared test && pnpm --filter @tutorpulse/api test",
+    "typecheck": "pnpm --filter @tutorpulse/shared typecheck && pnpm --filter @tutorpulse/api typecheck && pnpm --filter @tutorpulse/web typecheck && pnpm --filter @tutorpulse/mobile typecheck",
+    "db:generate": "pnpm --filter @tutorpulse/api db:generate",
+    "db:push": "pnpm --filter @tutorpulse/api db:push",
+    "db:migrate": "pnpm --filter @tutorpulse/api db:migrate",
+    "db:seed": "pnpm --filter @tutorpulse/api db:seed"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "expo": {
+    "name": "TutorPulse",
+    "slug": "tutorpulse",
+    "version": "1.0.0",
+    "scheme": "tutorpulse",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "plugins": ["expo-router", "expo-secure-store"],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

@@ -1,0 +1,553 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  STUDENT
+  TEACHER
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum KycStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum TeachingMode {
+  ONLINE
+  IN_PERSON
+  HYBRID
+}
+
+enum BookingMode {
+  ONLINE
+  IN_PERSON
+}
+
+enum BookingStatus {
+  PENDING_PAYMENT
+  CONFIRMED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  DISPUTED
+  REFUNDED
+}
+
+enum EscrowStatus {
+  UNPAID
+  HELD_IN_ESCROW
+  RELEASED_TO_TEACHER
+  REFUNDED_TO_STUDENT
+  PARTIAL_REFUND
+}
+
+enum PayoutStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED_REFUND
+  RESOLVED_RELEASE
+  RESOLVED_SPLIT
+}
+
+enum CurrencyCode {
+  INR
+  USD
+}
+
+enum PaymentProvider {
+  SANDBOX
+  RAZORPAY
+  STRIPE
+}
+
+enum LedgerEntryType {
+  BOOKING_PAYMENT
+  ESCROW_HOLD
+  ESCROW_RELEASE
+  PLATFORM_COMMISSION
+  REFUND_CREDIT
+  PAYOUT_DEBIT
+  PAYOUT_REVERSAL
+  WALLET_TOPUP
+}
+
+enum LedgerDirection {
+  CREDIT
+  DEBIT
+}
+
+enum OtpType {
+  START
+  END
+}
+
+model User {
+  id                    String        @id @default(cuid())
+  email                 String        @unique
+  name                  String
+  phone                 String?
+  passwordHash          String
+  role                  UserRole      @default(STUDENT)
+  status                AccountStatus @default(ACTIVE)
+  avatarUrl             String?
+  preferredCurrency     CurrencyCode  @default(INR)
+  totpEnabled           Boolean       @default(false)
+  totpSecretEncrypted   String?
+  failedLoginAttempts   Int           @default(0)
+  lockedUntil           DateTime?
+  lastLoginAt           DateTime?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  studentProfile        StudentProfile?
+  teacherProfile        TeacherProfile?
+  refreshTokens         RefreshToken[]
+  wallet                Wallet?
+  paymentTransactions   PaymentTransaction[]
+  sentMessages          ClassroomMessage[]
+  notifications         Notification[]
+  auditLogs             AuditLog[]     @relation("AuditActor")
+  disputesOpened        Dispute[]      @relation("DisputeOpener")
+  disputesResolved      Dispute[]      @relation("DisputeResolver")
+  payoutsReviewed       PayoutRequest[] @relation("PayoutReviewer")
+
+  @@index([role, status])
+}
+
+model RefreshToken {
+  id                String    @id @default(cuid())
+  userId            String
+  tokenHash         String    @unique
+  tokenFamilyId     String
+  deviceLabel       String?
+  ipAddress         String?
+  userAgent         String?
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  replacedByTokenId String?
+  createdAt         DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, tokenFamilyId])
+  @@index([expiresAt])
+}
+
+model StudentProfile {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  gradeLevel    String?
+  city          String?
+  addressLine   String?
+  guardianPhone String?
+  learningGoals String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+  reviews  Review[]
+}
+
+model TeacherProfile {
+  id                  String       @id @default(cuid())
+  userId              String       @unique
+  headline            String       @default("Experienced Part-Time Tutor")
+  bio                 String       @default("")
+  qualifications      String       @default("")
+  yearsExperience     Int          @default(1)
+  hourlyRateMinor     Int          @default(50000)
+  currency            CurrencyCode @default(INR)
+  teachingMode        TeachingMode @default(HYBRID)
+  city                String       @default("Bengaluru")
+  locality            String?
+  serviceRadiusKm     Int          @default(10)
+  pack5DiscountBps    Int          @default(800)
+  pack10DiscountBps   Int          @default(1500)
+  instantBook         Boolean      @default(true)
+  languages           String[]     @default(["English", "Hindi"])
+  kycStatus           KycStatus    @default(DRAFT)
+  kycNotes            String?
+  isFeatured          Boolean      @default(false)
+  averageRating       Float        @default(0)
+  totalReviews        Int          @default(0)
+  totalCompletedHours Float        @default(0)
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  user                   User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documents              TeacherDocument[]
+  subjects               TeacherSubject[]
+  availabilityRules      AvailabilityRule[]
+  availabilityExceptions AvailabilityException[]
+  bookings               Booking[]
+  reviews                Review[]
+  sessionNotes           SessionNote[]
+  payoutRequests         PayoutRequest[]
+
+  @@index([kycStatus, teachingMode, city])
+  @@index([hourlyRateMinor, averageRating])
+}
+
+model TeacherDocument {
+  id               String   @id @default(cuid())
+  teacherId        String
+  docType          String
+  originalFilename String
+  storageKey       String   @unique
+  mimeType         String
+  sizeBytes        Int
+  createdAt        DateTime @default(now())
+
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@index([teacherId])
+}
+
+model Subject {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  category  String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  teachers TeacherSubject[]
+  bookings Booking[]
+}
+
+model TeacherSubject {
+  id          String   @id @default(cuid())
+  teacherId   String
+  subjectId   String
+  gradeLevels String[]
+
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  subject Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@unique([teacherId, subjectId])
+}
+
+model AvailabilityRule {
+  id          String  @id @default(cuid())
+  teacherId   String
+  dayOfWeek   Int
+  startMinute Int
+  endMinute   Int
+  isActive    Boolean @default(true)
+
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@index([teacherId, dayOfWeek, isActive])
+}
+
+model AvailabilityException {
+  id            String  @id @default(cuid())
+  teacherId     String
+  date          String
+  isUnavailable Boolean @default(true)
+  startMinute   Int?
+  endMinute     Int?
+  reason        String?
+
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@index([teacherId, date])
+}
+
+model Booking {
+  id                      String        @id @default(cuid())
+  bookingCode             String        @unique
+  studentId               String
+  teacherId               String
+  subjectId               String
+  startTime               DateTime
+  endTime                 DateTime
+  durationMinutes         Int
+  mode                    BookingMode
+  sessionCount            Int           @default(1)
+  status                  BookingStatus @default(PENDING_PAYMENT)
+  escrowStatus            EscrowStatus  @default(UNPAID)
+  hourlyRateMinor         Int
+  baseTuitionMinor        Int
+  packDiscountMinor       Int           @default(0)
+  promoDiscountMinor      Int           @default(0)
+  totalPaidMinor          Int
+  platformCommissionMinor Int
+  teacherNetMinor         Int
+  currency                CurrencyCode  @default(INR)
+  promoCode               String?
+  addressLine             String?
+  city                    String?
+  studentNotes            String?
+  cancellationReason      String?
+  cancelledBy             UserRole?
+  cancelledAt             DateTime?
+  startedAt               DateTime?
+  completedAt             DateTime?
+  classroomRoomId         String        @unique
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
+
+  student            StudentProfile      @relation(fields: [studentId], references: [id])
+  teacher            TeacherProfile      @relation(fields: [teacherId], references: [id])
+  subject            Subject             @relation(fields: [subjectId], references: [id])
+  otps               BookingOtp[]
+  paymentTransaction PaymentTransaction?
+  messages           ClassroomMessage[]
+  sessionNote        SessionNote?
+  review             Review?
+  dispute            Dispute?
+  ledgerEntries      LedgerEntry[]
+
+  @@index([teacherId, startTime, endTime, status])
+  @@index([studentId, status, startTime])
+}
+
+model BookingOtp {
+  id             String    @id @default(cuid())
+  bookingId      String
+  otpType        OtpType
+  codeHash       String
+  devPreviewCode String?
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5)
+  expiresAt      DateTime
+  verifiedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, otpType])
+}
+
+model PaymentTransaction {
+  id                String          @id @default(cuid())
+  bookingId         String          @unique
+  userId            String
+  provider          PaymentProvider @default(SANDBOX)
+  providerOrderId   String?
+  providerPaymentId String?
+  paymentMethod     String?
+  amountMinor       Int
+  currency          CurrencyCode    @default(INR)
+  status            String
+  idempotencyKey    String          @unique
+  metadata          Json?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id])
+
+  @@index([userId, status])
+}
+
+model IdempotencyRecord {
+  id           String   @id @default(cuid())
+  key          String   @unique
+  userId       String
+  endpoint     String
+  statusCode   Int
+  responseBody Json
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@index([expiresAt])
+}
+
+model Wallet {
+  id                 String       @id @default(cuid())
+  userId             String       @unique
+  currency           CurrencyCode @default(INR)
+  availableMinor     Int          @default(0)
+  pendingEscrowMinor Int          @default(0)
+  updatedAt          DateTime     @updatedAt
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerEntries LedgerEntry[]
+}
+
+model LedgerEntry {
+  id              String          @id @default(cuid())
+  walletId        String
+  bookingId       String?
+  payoutRequestId String?
+  entryType       LedgerEntryType
+  direction       LedgerDirection
+  amountMinor     Int
+  currency        CurrencyCode    @default(INR)
+  description     String
+  createdAt       DateTime        @default(now())
+
+  wallet        Wallet         @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  booking       Booking?       @relation(fields: [bookingId], references: [id])
+  payoutRequest PayoutRequest? @relation(fields: [payoutRequestId], references: [id])
+
+  @@index([walletId, createdAt])
+  @@index([bookingId])
+}
+
+model PayoutRequest {
+  id                 String       @id @default(cuid())
+  teacherId          String
+  amountMinor        Int
+  currency           CurrencyCode @default(INR)
+  destinationType    String
+  destinationAccount String
+  status             PayoutStatus @default(PENDING)
+  referenceId        String?
+  adminNotes         String?
+  reviewedById       String?
+  reviewedAt         DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  teacher       TeacherProfile @relation(fields: [teacherId], references: [id])
+  reviewedBy    User?          @relation("PayoutReviewer", fields: [reviewedById], references: [id])
+  ledgerEntries LedgerEntry[]
+
+  @@index([teacherId, status])
+  @@index([status, createdAt])
+}
+
+model ClassroomMessage {
+  id        String   @id @default(cuid())
+  bookingId String
+  senderId  String
+  content   String
+  wasMasked Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  sender  User    @relation(fields: [senderId], references: [id])
+
+  @@index([bookingId, createdAt])
+}
+
+model SessionNote {
+  id            String   @id @default(cuid())
+  bookingId     String   @unique
+  teacherId     String
+  summary       String
+  homework      String?
+  resourceLinks String[] @default([])
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  booking Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  bookingId String   @unique
+  studentId String
+  teacherId String
+  rating    Int
+  comment   String
+  createdAt DateTime @default(now())
+
+  booking Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  student StudentProfile @relation(fields: [studentId], references: [id])
+  teacher TeacherProfile @relation(fields: [teacherId], references: [id])
+
+  @@index([teacherId, createdAt])
+}
+
+model Dispute {
+  id              String        @id @default(cuid())
+  bookingId       String        @unique
+  openedById      String
+  reason          String
+  status          DisputeStatus @default(OPEN)
+  resolutionNotes String?
+  resolvedById    String?
+  resolvedAt      DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  booking    Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  openedBy   User    @relation("DisputeOpener", fields: [openedById], references: [id])
+  resolvedBy User?   @relation("DisputeResolver", fields: [resolvedById], references: [id])
+
+  @@index([status, createdAt])
+}
+
+model PromoCode {
+  id               String   @id @default(cuid())
+  code             String   @unique
+  discountType     String
+  value            Int
+  maxDiscountMinor Int?
+  minOrderMinor    Int      @default(0)
+  maxUses          Int      @default(500)
+  usedCount        Int      @default(0)
+  isActive         Boolean  @default(true)
+  expiresAt        DateTime?
+  createdAt        DateTime @default(now())
+}
+
+model PlatformSetting {
+  id                    String   @id @default("default")
+  platformCommissionBps Int      @default(1500)
+  fullRefundHours       Int      @default(12)
+  partialRefundMinHours Int      @default(2)
+  partialRefundFeeBps   Int      @default(5000)
+  maintenanceBanner     String?
+  updatedAt             DateTime @updatedAt
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  body      String
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actorRole  String
+  action     String
+  targetType String
+  targetId   String
+  ipAddress  String?
+  userAgent  String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([action, createdAt])
+  @@index([targetType, targetId])
+}

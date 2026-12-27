@@ -1,0 +1,24 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100;
+  }
+}
+
+.glass-panel {
+  @apply bg-white/80 backdrop-blur-xl border border-slate-200/80 dark:bg-slate-900/75 dark:border-slate-800/80;
+}
+
+.gradient-mesh {
+  background-image:
+    radial-gradient(at 15% 15%, rgba(16, 185, 129, 0.14) 0px, transparent 50%),
+    radial-gradient(at 85% 20%, rgba(245, 158, 11, 0.12) 0px, transparent 45%),
+    radial-gradient(at 50% 90%, rgba(14, 165, 233, 0.08) 0px, transparent 50%);
+}
